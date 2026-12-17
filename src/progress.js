@@ -3,22 +3,18 @@ const path = require('path');
 const crypto = require('crypto');
 
 class ProgressManager {
-    constructor(archivePath, progressDir = '.progress') {
+    constructor(archivePath, progressDir = '.progress', logger = null) {
         this.archivePath = archivePath;
         this.progressDir = progressDir;
+        this.logger = logger || console;
         this.archiveHash = this._generateArchiveHash();
         this.progressFile = path.join(this.progressDir, `${this.archiveHash}.json`);
-        this.savePromise = Promise.resolve();
-        
-        if (!fs.existsSync(this.progressDir)) {
-            fs.mkdirSync(this.progressDir, { recursive: true });
-        }
     }
 
     _generateArchiveHash() {
         const stats = fs.statSync(this.archivePath);
         const hashInput = `${this.archivePath}-${stats.size}-${stats.mtimeMs}`;
-        return crypto.createHash('md5').update(hashInput).digest('hex');
+        return crypto.createHash('sha256').update(hashInput).digest('hex');
     }
 
     saveProgress(data) {
@@ -27,12 +23,22 @@ class ProgressManager {
             timestamp: Date.now(),
             archivePath: this.archivePath
         };
-        
-        // Use synchronous write for reliability to avoid empty/corrupted files
+        const tmpFile = `${this.progressFile}.tmp-${process.pid}`;
+
+        // Atomic write: write to a temporary file then rename to avoid corrupted progress
         try {
-            fs.writeFileSync(this.progressFile, JSON.stringify(progressData, null, 2));
+            if (!fs.existsSync(this.progressDir)) {
+                fs.mkdirSync(this.progressDir, { recursive: true });
+            }
+            fs.writeFileSync(tmpFile, JSON.stringify(progressData, null, 2));
+            fs.renameSync(tmpFile, this.progressFile);
         } catch (err) {
-            console.warn('Failed to save progress:', err);
+            try {
+                if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+            } catch (_) {
+                // ignore cleanup errors
+            }
+            this.logger.warn('Failed to save progress:', err);
         }
     }
 
@@ -43,19 +49,36 @@ class ProgressManager {
         try {
             const data = fs.readFileSync(this.progressFile, 'utf8');
             if (!data || data.trim() === '') {
-                console.warn('Progress file is empty, ignoring');
+                this.logger.warn('Progress file is empty, ignoring');
                 return null;
             }
-            return JSON.parse(data);
+            const parsed = JSON.parse(data);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                this.logger.warn('Progress file is malformed, ignoring');
+                return null;
+            }
+            if (typeof parsed.mode !== 'string' || !parsed.options || typeof parsed.options !== 'object') {
+                this.logger.warn('Progress file is missing required fields, ignoring');
+                return null;
+            }
+            if (parsed.data !== undefined && (typeof parsed.data !== 'object' || parsed.data === null)) {
+                this.logger.warn('Progress file data is malformed, ignoring');
+                return null;
+            }
+            return parsed;
         } catch (error) {
-            console.warn('Failed to load progress file:', error.message);
+            this.logger.warn('Failed to load progress file:', error.message);
             return null;
         }
     }
 
     clearProgress() {
-        if (fs.existsSync(this.progressFile)) {
-            fs.unlinkSync(this.progressFile);
+        try {
+            if (fs.existsSync(this.progressFile)) {
+                fs.unlinkSync(this.progressFile);
+            }
+        } catch (error) {
+            this.logger.warn('Failed to clear progress file:', error.message);
         }
     }
 

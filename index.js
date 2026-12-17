@@ -3,32 +3,72 @@ const ZipDecrypt = require('./src/zip');
 const RarDecrypt = require('./src/rar');
 
 class ArchiveDecryptWrapper {
-    constructor(archivePath) {
+    constructor(archivePath, options = {}) {
         this.archivePath = archivePath;
-        const ext = path.extname(archivePath).toLowerCase();
+        this.globalOptions = options || {};
+        this.decryptor = null;
+        this._activeRunner = null;
 
-        if (ext === '.zip') {
-            this.decryptor = new ZipDecrypt(archivePath);
-        } else if (ext === '.rar') {
-            this.decryptor = new RarDecrypt(archivePath);
-        } else {
+        const ext = path.extname(archivePath).toLowerCase();
+        if (ext !== '.zip' && ext !== '.rar') {
             throw new Error(`Unsupported archive format: ${ext}`);
+        }
+    }
+
+    _getDecryptor() {
+        if (!this.decryptor) {
+            const ext = path.extname(this.archivePath).toLowerCase();
+            if (ext === '.zip') {
+                this.decryptor = new ZipDecrypt(this.archivePath, this.globalOptions);
+            } else if (ext === '.rar') {
+                this.decryptor = new RarDecrypt(this.archivePath, this.globalOptions);
+            } else {
+                throw new Error(`Unsupported archive format: ${ext}`);
+            }
+        }
+        return this.decryptor;
+    }
+
+    async _runParallel(mode, options) {
+        const ParallelRunner = require('./src/parallel');
+        const runner = new ParallelRunner(this.archivePath, this.globalOptions);
+        this._activeRunner = runner;
+        try {
+            return await runner.run(mode, options);
+        } finally {
+            this._activeRunner = null;
         }
     }
 
     // Dictionary attack
     async dictionaryAttack(options = {}) {
-        return this.decryptor.dictionaryAttack(options);
+        if ((options.workers || 1) > 1) {
+            return this._runParallel('dictionary', options);
+        }
+        return this._getDecryptor().dictionaryAttack(options);
     }
 
     // Brute force attack
     async bruteForceAttack(options = {}) {
-        return this.decryptor.bruteForceAttack(options);
+        if ((options.workers || 1) > 1) {
+            return this._runParallel('bruteForce', options);
+        }
+        return this._getDecryptor().bruteForceAttack(options);
     }
 
     // Hybrid attack (dictionary + brute force)
     async hybridAttack(options = {}) {
-        return this.decryptor.hybridAttack(options);
+        if ((options.workers || 1) > 1) {
+            return this._runParallel('hybrid', options);
+        }
+        return this._getDecryptor().hybridAttack(options);
+    }
+
+    // Save current attack progress (used by CLI signal handlers)
+    saveProgress() {
+        if (this._activeRunner) return this._activeRunner.saveProgress();
+        if (this.decryptor) return this.decryptor.saveProgress();
+        return false;
     }
 }
 

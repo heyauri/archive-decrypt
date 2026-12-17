@@ -2,11 +2,22 @@
   "name": "archive-decrypt",
   "version": "1.1.0",
   "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "global.js",
+    "src"
+  ],
   "bin": {
     "archive-decrypt": "global.js"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test test/",
+    "bench": "node test/benchmark.js"
+  },
+  "engines": {
+    "node": ">=18"
   },
   "keywords": [
     "zip",
@@ -19,7 +30,7 @@
   "license": "MIT",
   "description": "A Node.js package for brute force and dictionary attacks on encrypted archive files",
   "dependencies": {
-    "adm-zip": "^0.5.12",
+    "adm-zip": "^0.6.1",
     "commander": "^12.0.0",
     "node-unrar-js": "^2.0.2"
   }

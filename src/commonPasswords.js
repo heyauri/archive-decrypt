@@ -10,12 +10,16 @@
  */
 function generateSequentialNumbers(minLength = 3, maxLength = 8) {
     const passwords = new Set();
+    if (maxLength < minLength) return passwords;
+
+    // Build the digit sequence once, then slice to each requested length
+    let sequence = '';
+    let next = 1;
+    while (sequence.length < maxLength) {
+        sequence += (next++).toString();
+    }
     for (let len = minLength; len <= maxLength; len++) {
-        let password = '';
-        for (let i = 0; i < len; i++) {
-            password += (i + 1).toString();
-        }
-        passwords.add(password.slice(0, len));
+        passwords.add(sequence.slice(0, len));
     }
     return passwords;
 }
@@ -139,18 +143,20 @@ function generateCommonWords() {
  * @param {boolean} options.commonWords - Include common words
  * @returns {Set<string>} All common passwords
  */
-function generateCommonPasswords(options = {}) {
-    const {
-        sequential = true,
-        sequentialOptions = { minLength: 3, maxLength: 8 },
-        repeated = true,
-        repeatedOptions = { minLength: 3, maxLength: 8 },
-        birthdays = true,
-        birthdayOptions = { startYear: 1970, endYear: new Date().getFullYear() },
-        patterns = true,
-        commonWords = true
-    } = options;
+const commonPasswordsCache = new Map();
+const MAX_COMMON_PASSWORDS_CACHE = 5;
 
+function buildCommonPasswords(resolved) {
+    const {
+        sequential,
+        sequentialOptions,
+        repeated,
+        repeatedOptions,
+        birthdays,
+        birthdayOptions,
+        patterns,
+        commonWords
+    } = resolved;
     const passwords = new Set();
 
     if (commonWords) {
@@ -184,6 +190,53 @@ function generateCommonPasswords(options = {}) {
     }
 
     return passwords;
+}
+
+function generateCommonPasswords(options = {}) {
+    const {
+        sequential = true,
+        sequentialOptions = {},
+        repeated = true,
+        repeatedOptions = {},
+        birthdays = true,
+        birthdayOptions = {},
+        patterns = true,
+        commonWords = true
+    } = options;
+
+    // Merge nested options with defaults so partial options don't silently disable a category
+    const seqOpts = { minLength: 3, maxLength: 8, ...sequentialOptions };
+    const repOpts = { minLength: 3, maxLength: 8, ...repeatedOptions };
+    const bdayOpts = { startYear: 1970, endYear: new Date().getFullYear(), ...birthdayOptions };
+
+    const resolved = {
+        sequential,
+        sequentialOptions: seqOpts,
+        repeated,
+        repeatedOptions: repOpts,
+        birthdays,
+        birthdayOptions: bdayOpts,
+        patterns,
+        commonWords
+    };
+    const cacheKey = JSON.stringify(resolved);
+
+    let cached = commonPasswordsCache.get(cacheKey);
+    if (!cached) {
+        cached = [...buildCommonPasswords(resolved)];
+        if (commonPasswordsCache.size >= MAX_COMMON_PASSWORDS_CACHE) {
+            const oldestKey = commonPasswordsCache.keys().next().value;
+            commonPasswordsCache.delete(oldestKey);
+        }
+        commonPasswordsCache.set(cacheKey, cached);
+    } else {
+        // Refresh LRU order
+        commonPasswordsCache.delete(cacheKey);
+        commonPasswordsCache.set(cacheKey, cached);
+    }
+
+    // Return a fresh Set so callers can safely mutate their own copy
+    return new Set(cached);
 }
 
 module.exports = {

@@ -251,17 +251,30 @@ const dictionary = ['password', '1234', 'qwerty'];
 
 All attack methods support these options:
 
-- `targetFileName`: Optional. Verify password by extracting this specific file. If the file doesn't exist in the archive, the attack will terminate immediately. If not specified, the smallest file will be automatically selected for faster verification.
+- `targetFileName`: Optional. Verify password by extracting this specific file. If the file doesn't exist in the archive, the attack will terminate immediately. If not specified, the smallest encrypted non-empty file will be automatically selected for faster verification.
 - `maxAttempts`: Maximum number of attempts (default: Infinity)
 - `delay`: Delay between attempts in milliseconds (default: 0)
 - `ignoreUnexpectedError`: Ignore unexpected errors and continue trying (default: true). This helps with zlib errors (Z_DATA_ERROR, CRC32 checksum failed, etc.) that can occur when trying wrong passwords.
-- `saveProgress`: Enable progress saving for resume (default: true for CLI, false for API)
-- `loadProgress`: Load and resume from saved progress (default: false)
+- `saveProgress`: Enable progress saving for resume (default: false for API, enabled by default in CLI; disable with `--no-save-progress`)
+- `loadProgress`: Load and resume from saved progress (default: false for API, enabled by default in CLI; disable with `--no-load-progress`)
 - `progressInterval`: Progress save interval in milliseconds (default: 60000)
+- `workers`: Number of parallel worker threads (default: 1, CLI: `--workers <number>`). In worker mode `onAttempt` is throttled (about every 200ms) while `onSuccess`/`onFailure`/`onAbort` are still invoked normally in the parent process.
+- `signal`: Optional `AbortSignal` used to cancel an attack. Progress is saved before returning and `onAbort` is called.
 - `--no-common-passwords`: Disable automatic generation of common passwords (CLI only)
 - `onAttempt`: Callback function called for each attempt. Receives parameters: (password, attempts, { speed, eta, total })
 - `onSuccess`: Callback function called when password is found. Receives parameters: (password, attempts, { elapsed, speed })
 - `onFailure`: Callback function called when password is not found. Receives parameters: ({ elapsed, speed, attempts })
+- `onAbort`: Callback function called when the attack is cancelled via `signal`. Receives parameters: ({ elapsed, speed, attempts })
+
+### Constructor Options
+
+```javascript
+const archiveDecrypt = new ArchiveDecrypt('encrypted.zip', {
+  logger: console,        // Custom logger with info/log, warn, error methods
+  silent: false,          // Set true to disable all library logging
+  progressDir: '.progress' // Directory used to store progress files
+});
+```
 
 ### Dictionary Attack Options
 
@@ -280,6 +293,11 @@ All attack methods support these options:
 - `minLength`: Minimum password length (default: 1)
 - `maxLength`: Maximum password length (default: 10)
 
+### Hybrid Attack Options
+
+- All dictionary and brute force options above
+- `skipDictionaryDuplicates`: Skip brute force candidates that were already tried during the dictionary phase (default: true, single-thread mode)
+
 ## Performance Considerations
 
 - **Dictionary Attack**: Fastest option, especially with a good wordlist
@@ -290,6 +308,8 @@ All attack methods support these options:
 - **RAR vs ZIP**: ZIP files are generally faster to verify than RAR files
 - **Character Set Size**: Smaller character sets will result in faster brute force attacks
 - **Password Length**: The number of combinations grows exponentially with password length
+- **Parallel Workers**: Use `--workers <n>` (or the `workers` option) to split dictionary/brute-force work across CPU cores
+- **ZIP Fast Path**: Wrong ZIP passwords are rejected with a lightweight ZipCrypto header check, and only candidates passing the header check are fully decompressed and CRC-verified
 
 ## Security Note
 
@@ -301,7 +321,10 @@ All attack methods support these options:
 - For ZIP files, uses adm-zip for password verification
 - Large character sets and long passwords can result in very slow brute force attacks
 - Target file name must match exactly, including path and case sensitivity
-- Does not support all compression methods or encryption algorithms
+- Does not support all compression methods or encryption algorithms (ZIP AES encryption is not supported)
+- Header-encrypted RAR archives (encrypted file names) are not supported
+- Worker mode duplicates archive data in each worker thread, so memory usage scales with `workers`; progress resuming in worker mode requires the same `workers` value
+- Progress indices use JavaScript numbers, so resuming after more than 2^53 attempts is not supported (practically unreachable)
 
 ## FAQ
 
@@ -319,7 +342,7 @@ A: These are normal when trying wrong passwords. The tool handles them by defaul
 
 ### Q: Can I pause and resume attacks?
 
-A: Yes! Use the `--save-progress` and `--load-progress` options. Progress is automatically saved at regular intervals (default 60 seconds). See the [Progress Saving & Resume](#progress-saving--resume) section for more details.
+A: Yes! Progress saving and loading are enabled by default in the CLI (use `--no-save-progress` / `--no-load-progress` to disable them). Progress is automatically saved at regular intervals (default 60 seconds). See the [Progress Saving & Resume](#progress-saving--resume) section for more details.
 
 ## Progress Saving & Resume
 
@@ -335,17 +358,20 @@ ArchiveDecrypt supports saving attack progress and resuming later. This is espec
 ### CLI Usage
 
 ```bash
-# Start an attack with progress saving enabled
-archive-decrypt dictionary encrypted.zip passwords.txt --save-progress
+# Progress saving and loading are enabled by default
+archive-decrypt dictionary encrypted.zip passwords.txt
 
-# Later, resume from saved progress
-archive-decrypt dictionary encrypted.zip passwords.txt --load-progress --save-progress
+# Later, it automatically resumes from saved progress
+archive-decrypt dictionary encrypted.zip passwords.txt
+
+# Disable progress saving or loading when needed
+archive-decrypt dictionary encrypted.zip passwords.txt --no-save-progress --no-load-progress
 
 # Custom progress save interval (in milliseconds)
-archive-decrypt brute-force encrypted.zip --save-progress --progress-interval 30000
+archive-decrypt brute-force encrypted.zip --progress-interval 30000
 
 # Hybrid attack with progress
-archive-decrypt hybrid encrypted.zip passwords.txt --save-progress --load-progress
+archive-decrypt hybrid encrypted.zip passwords.txt
 ```
 
 ### API Usage
@@ -371,7 +397,7 @@ await archiveDecrypt.bruteForceAttack({
 ### Progress Validation
 
 Before resuming, the tool validates that:
-- **Dictionary attacks**: Dictionary content and length haven't changed (verified via MD5 hash)
+- **Dictionary attacks**: Dictionary content and length haven't changed (verified via SHA-256 hash)
 - **Brute force attacks**: Character set, minLength, and maxLength haven't changed
 - **Hybrid attacks**: All of the above
 

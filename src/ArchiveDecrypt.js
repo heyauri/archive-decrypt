@@ -4,7 +4,6 @@ const utils = require('./utils');
 const ProgressManager = require('./progress');
 const commonPasswords = require('./commonPasswords');
 const crypto = require('crypto');
-const MAX_CACHE_SIZE = 10000;
 
 const CHARSET_PRESETS = {
     lowercase: 'abcdefghijklmnopqrstuvwxyz',
@@ -15,16 +14,17 @@ const CHARSET_PRESETS = {
     alphanumeric: 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
 };
 
+const DEFAULT_BRUTE_FORCE_CHARSET = CHARSET_PRESETS.alphanumeric;
+
 const DEFAULT_OPTIONS = {
     targetFileName: null,
     charset: null,
     minLength: 1,
     maxLength: 10,
     maxAttempts: Infinity,
-    multiFileValidate: false,
     ignoreUnexpectedError: true,
-    saveProgress: true,
-    loadProgress: true,
+    saveProgress: false,
+    loadProgress: false,
     progressInterval: 60000,
     includeCommonPasswords: true,
     commonPasswordsOptions: {
@@ -34,18 +34,44 @@ const DEFAULT_OPTIONS = {
         patterns: true,
         commonWords: true
     },
-    delay: 0
+    delay: 0,
+    workers: 1,
+    skipDictionaryDuplicates: true
 };
 
+const PROGRESS_CHECK_INTERVAL = 64;
+const EVENT_LOOP_YIELD_INTERVAL_MS = 5;
+
 class ArchiveDecrypt {
-    constructor(archivePath) {
+    constructor(archivePath, globalOptions = {}) {
+        const safeGlobalOptions = globalOptions || {};
         this.archivePath = archivePath;
+        this.logger = utils.createLogger(safeGlobalOptions.logger, safeGlobalOptions.silent);
         this.decryptMode = null;
         this.decryptPhase = null;
-        this.passwordCache = new utils.Cache(MAX_CACHE_SIZE);
-        this.progressManager = new ProgressManager(archivePath);
-        this.options = { ...DEFAULT_OPTIONS };
-        this._internal = {
+        this.progressManager = new ProgressManager(
+            archivePath,
+            safeGlobalOptions.progressDir || '.progress',
+            this.logger
+        );
+        this.options = this._createDefaultOptions();
+        this._internal = this._createInternalState();
+        this.targetFile = null;
+        this.startTime = null;
+        this.stats = null;
+        this.lastProgressSave = 0;
+        this._elapsedBeforeCurrentPhase = 0;
+    }
+
+    _createDefaultOptions() {
+        return {
+            ...DEFAULT_OPTIONS,
+            commonPasswordsOptions: { ...DEFAULT_OPTIONS.commonPasswordsOptions }
+        };
+    }
+
+    _createInternalState() {
+        return {
             dictionaryInfo: {
                 hash: null,
                 length: null,
@@ -59,41 +85,91 @@ class ArchiveDecrypt {
                 bruteForce: 0,
             }
         };
-        this.targetFile = null;
-        this.targetFileNotFound = false;
-        this.startTime = null;
-        this.stats = null;
-        this.lastProgressSave = 0;
-        // to avoid directly exit while mode is hybrid but dictionary attack failed
-        this.failureModeCount = 0;
-        this.failureModeLimit = 1;
-        this._signalHandlersSetup = false;
-
-        this._setupSignalHandlers();
-    }
-
-    _calculateDictionaryHash(dictionary = [], includeCommonPasswords = true, commonPasswordsOptions = {}) {
-        let combinedPasswords = dictionary;
-        if (includeCommonPasswords) {
-            const commonPwds = [...commonPasswords.generateCommonPasswords(commonPasswordsOptions)];
-            const allPasswords = new Set([...combinedPasswords, ...commonPwds]);
-            combinedPasswords = [...allPasswords];
-        }
-        this._internal.dictionaryInfo.hash = crypto.createHash('md5').update(combinedPasswords.join('\n')).digest('hex');
-        this._internal.dictionaryInfo.length = dictionary.length; // Only include original dictionary length, not commonPassword
-        this._internal.total.dictionary = combinedPasswords.length; // Total includes all passwords
     }
 
     /**
-     * Normalize charset to preset name if possible
+     * Reset per-attack state so an instance can be safely reused
+     */
+    _beginAttack(mode, options = {}) {
+        if (Object.prototype.toString.call(options) !== '[object Object]') {
+            throw new Error('Options must be an object');
+        }
+        this.decryptMode = mode;
+        this.decryptPhase = null;
+
+        const definedOptions = {};
+        for (const [key, value] of Object.entries(options)) {
+            if (value !== undefined) {
+                definedOptions[key] = value;
+            }
+        }
+
+        this.options = {
+            ...DEFAULT_OPTIONS,
+            ...definedOptions,
+            commonPasswordsOptions: {
+                ...DEFAULT_OPTIONS.commonPasswordsOptions,
+                ...(definedOptions.commonPasswordsOptions || {})
+            }
+        };
+        this._validateAttackOptions(this.options);
+
+        this._internal = this._createInternalState();
+        this.targetFile = null;
+        this.startTime = null;
+        this.stats = null;
+        this.lastProgressSave = 0;
+        this._elapsedBeforeCurrentPhase = 0;
+    }
+
+    /**
+     * Build the deduplicated password list for dictionary attacks
+     */
+    _buildCombinedPasswords(dictionary, includeCommonPasswords, commonPasswordsOptions) {
+        const combined = new Set(dictionary);
+        if (includeCommonPasswords) {
+            const commonPwds = commonPasswords.generateCommonPasswords(commonPasswordsOptions);
+            for (const pwd of commonPwds) {
+                combined.add(pwd);
+            }
+        }
+        return [...combined];
+    }
+
+    _setDictionaryInfo(passwordArray, originalDictionaryLength) {
+        const hash = crypto.createHash('sha256');
+        if (passwordArray.length > 0) {
+            hash.update(passwordArray[0]);
+            for (let i = 1; i < passwordArray.length; i++) {
+                hash.update('\n');
+                hash.update(passwordArray[i]);
+            }
+        }
+        this._internal.dictionaryInfo.hash = hash.digest('hex');
+        this._internal.dictionaryInfo.length = originalDictionaryLength;
+        this._internal.total.dictionary = passwordArray.length;
+    }
+
+    /**
+     * Normalize charset preset name to its character string
      */
     _normalizeCharset(charset) {
         if (!charset) return charset;
-        if (CHARSET_PRESETS[charset]) return CHARSET_PRESETS[charset];
-        for (const [, presetValue] of Object.entries(CHARSET_PRESETS)) {
-            if (charset === presetValue) return presetValue;
-        }
-        return charset;
+        return CHARSET_PRESETS[charset] || charset;
+    }
+
+    /**
+     * Expand preset and remove duplicate characters
+     */
+    _prepareCharset(charset) {
+        const normalized = this._normalizeCharset(charset);
+        if (typeof normalized !== 'string') return normalized;
+        return [...new Set(normalized)].join('');
+    }
+
+    _getEffectiveCharset(options) {
+        const raw = options.charset;
+        return this._prepareCharset(raw === null || raw === undefined ? DEFAULT_BRUTE_FORCE_CHARSET : raw);
     }
 
     /**
@@ -109,16 +185,46 @@ class ArchiveDecrypt {
     }
 
     /**
+     * Sanitize loaded progress data to avoid crashes on malformed/corrupted files
+     */
+    _restoreProgressData(loadedProgress) {
+        const loadedData = loadedProgress.data;
+        if (!loadedData || typeof loadedData !== 'object') return null;
+        const attempts = loadedData.attempts;
+        if (!attempts || typeof attempts !== 'object') return null;
+
+        const sanitizeCount = (value) => (Number.isFinite(value) && value >= 0 ? value : 0);
+        const sanitized = {
+            dictionaryInfo: {
+                ...this._internal.dictionaryInfo,
+                ...(loadedData.dictionaryInfo && typeof loadedData.dictionaryInfo === 'object' ? loadedData.dictionaryInfo : {})
+            },
+            attempts: {
+                dictionary: sanitizeCount(attempts.dictionary),
+                bruteForce: sanitizeCount(attempts.bruteForce)
+            },
+            total: {
+                ...this._internal.total,
+                ...(loadedData.total && typeof loadedData.total === 'object' ? loadedData.total : {})
+            }
+        };
+        if (loadedData.workerAttempts && typeof loadedData.workerAttempts === 'object') {
+            sanitized.workerAttempts = loadedData.workerAttempts;
+        }
+        return sanitized;
+    }
+
+    /**
      * Validate dictionary info from progress
      */
     _validateDictionaryProgress(loadedProgress) {
         const loadedDictInfo = loadedProgress.data?.dictionaryInfo || loadedProgress.dictionaryInfo;
         if (!loadedDictInfo || loadedDictInfo.hash !== this._internal.dictionaryInfo.hash) {
-            console.warn('Dictionary has changed, cannot resume progress');
+            this.logger.warn('Dictionary has changed, cannot resume progress');
             return false;
         }
-        if (!loadedDictInfo || loadedDictInfo.length !== this._internal.dictionaryInfo.length) {
-            console.warn('Dictionary length has changed, cannot resume progress');
+        if (loadedDictInfo.length !== this._internal.dictionaryInfo.length) {
+            this.logger.warn('Dictionary length has changed, cannot resume progress');
             return false;
         }
         return true;
@@ -128,19 +234,41 @@ class ArchiveDecrypt {
      * Validate brute force parameters from progress
      */
     _validateBruteForceProgress(loadedProgress, options) {
-        const loadedCharset = this._normalizeCharset(loadedProgress.options?.charset);
-        const currentCharset = this._normalizeCharset(options.charset);
+        const loadedCharset = this._prepareCharset(loadedProgress.options?.charset);
+        const currentCharset = this._getEffectiveCharset(options);
 
         if (loadedCharset !== currentCharset) {
-            console.warn('Charset has changed, cannot resume progress');
+            this.logger.warn('Charset has changed, cannot resume progress');
             return false;
         }
-        if (loadedProgress.options?.minLength !== options.minLength) {
-            console.warn('minLength has changed, cannot resume progress');
+        const loadedMinLength = loadedProgress.options?.minLength ?? DEFAULT_OPTIONS.minLength;
+        const loadedMaxLength = loadedProgress.options?.maxLength ?? DEFAULT_OPTIONS.maxLength;
+        const currentMinLength = options.minLength ?? DEFAULT_OPTIONS.minLength;
+        const currentMaxLength = options.maxLength ?? DEFAULT_OPTIONS.maxLength;
+
+        if (loadedMinLength !== currentMinLength) {
+            this.logger.warn('minLength has changed, cannot resume progress');
             return false;
         }
-        if (loadedProgress.options?.maxLength !== options.maxLength) {
-            console.warn('maxLength has changed, cannot resume progress');
+        if (loadedMaxLength !== currentMaxLength) {
+            this.logger.warn('maxLength has changed, cannot resume progress');
+            return false;
+        }
+        return true;
+    }
+
+    _validateCommonProgressOptions(loadedProgress, options) {
+        const loadedOptions = loadedProgress.options || {};
+        const loadedTarget = loadedOptions.targetFileName ?? null;
+        const currentTarget = options.targetFileName ?? null;
+        if (loadedTarget !== currentTarget) {
+            this.logger.warn('targetFileName has changed, cannot resume progress');
+            return false;
+        }
+        const loadedIgnore = loadedOptions.ignoreUnexpectedError ?? DEFAULT_OPTIONS.ignoreUnexpectedError;
+        const currentIgnore = options.ignoreUnexpectedError ?? DEFAULT_OPTIONS.ignoreUnexpectedError;
+        if (loadedIgnore !== currentIgnore) {
+            this.logger.warn('ignoreUnexpectedError has changed, cannot resume progress');
             return false;
         }
         return true;
@@ -149,11 +277,12 @@ class ArchiveDecrypt {
     /**
      * Validate loaded progress
      */
-    _validateProgress(loadedProgress, expectedMode, options, validateBoth = false) {
+    _validateProgress(loadedProgress, expectedMode, options) {
         if (!loadedProgress) return false;
         if (loadedProgress.mode !== expectedMode) return false;
+        if (!this._validateCommonProgressOptions(loadedProgress, options)) return false;
 
-        if (expectedMode === 'hybrid' || validateBoth) {
+        if (expectedMode === 'hybrid') {
             return this._validateDictionaryProgress(loadedProgress) &&
                 this._validateBruteForceProgress(loadedProgress, options);
         }
@@ -173,9 +302,7 @@ class ArchiveDecrypt {
      * Create progress data object
      */
     _createProgressData(options) {
-        const safeOptions = { ...options };
-        delete safeOptions.dictionary;
-
+        const { dictionary, signal, _shard, ...safeOptions } = options;
         const saveOptions = { ...safeOptions };
         saveOptions.charset = this._getCharsetPresetName(saveOptions.charset);
         // Handle Infinity for JSON serialization
@@ -192,31 +319,24 @@ class ArchiveDecrypt {
     }
 
     /**
-     * Reset attack attempts for non-hybrid mode
-     */
-    _resetAttemptsIfNotHybrid() {
-        if (this.decryptMode !== 'hybrid') {
-            this._internal.attempts.dictionary = 0;
-            this._internal.attempts.bruteForce = 0;
-        }
-    }
-
-    /**
      * Validate attack options
      */
     _validateAttackOptions(options) {
         this.checkOptions(options);
 
-        if (options.minLength !== undefined && options.maxLength !== undefined) {
-            if (options.minLength < 1) {
-                throw new Error('minLength must be at least 1');
-            }
-            if (options.maxLength > 100) {
-                throw new Error('maxLength must be at most 100');
-            }
+        const minLength = options.minLength ?? DEFAULT_OPTIONS.minLength;
+        const maxLength = options.maxLength ?? DEFAULT_OPTIONS.maxLength;
+        if (!Number.isInteger(minLength) || minLength < 1) {
+            throw new Error('minLength must be an integer of at least 1');
+        }
+        if (!Number.isInteger(maxLength) || maxLength > 100) {
+            throw new Error('maxLength must be an integer of at most 100');
+        }
+        if (minLength > maxLength) {
+            throw new Error('minLength must be less than or equal to maxLength');
         }
 
-        if (options.maxAttempts !== undefined && options.maxAttempts !== Infinity) {
+        if (options.maxAttempts !== undefined && options.maxAttempts !== null && options.maxAttempts !== Infinity) {
             if (!Number.isInteger(options.maxAttempts) || options.maxAttempts < 1) {
                 throw new Error('maxAttempts must be a positive integer');
             }
@@ -228,7 +348,25 @@ class ArchiveDecrypt {
             }
         }
 
+        if (options.progressInterval !== undefined) {
+            if (!Number.isFinite(options.progressInterval) || options.progressInterval <= 0) {
+                throw new Error('progressInterval must be a positive number');
+            }
+        }
+
+        if (options.workers !== undefined) {
+            if (!Number.isInteger(options.workers) || options.workers < 1) {
+                throw new Error('workers must be a positive integer');
+            }
+        }
+
         return true;
+    }
+
+    checkOptions(options) {
+        if (Object.prototype.toString.call(options) !== '[object Object]') {
+            throw new Error('Options must be an object');
+        }
     }
 
     /**
@@ -240,123 +378,43 @@ class ArchiveDecrypt {
             this.progressManager.saveProgress(progressData);
             this.lastProgressSave = Date.now();
         } catch (err) {
-            console.warn('Failed to save progress:', err.message);
+            this.logger.warn('Failed to save progress:', err.message);
         }
     }
 
     /**
-     * Setup signal handlers for pause/resume
+     * Public progress save hook for CLI signal handlers
      */
-    _setupSignalHandlers() {
-        if (this._signalHandlersSetup) return;
-
-        this._signalHandlersSetup = true;
-        let saveInProgress = false;
-
-        const handleSignal = (signal) => {
-            if (saveInProgress) return;
-            saveInProgress = true;
-
-            console.log(`\n\nReceived ${signal}, saving progress...`);
-
-            if (this.options.saveProgress) {
-                try {
-                    this._saveProgress();
-                    console.log('Progress saved. Next run will resume from here.');
-                } catch (error) {
-                    console.error('Error saving progress:', error);
-                }
-            }
-
-            process.exit(0);
-        };
-
-        // Handle all possible interrupt signals
-        process.on('SIGINT', handleSignal);  // Ctrl+C
-        process.on('SIGTERM', handleSignal); // Terminate
-        process.on('SIGBREAK', handleSignal); // Ctrl+Break (Windows)
-
-        // Windows-specific: listen for keypress events (more reliable)
-        if (process.platform === 'win32') {
-            const readline = require('readline');
-            const rl = readline.createInterface({
-                input: process.stdin,
-                output: process.stdout
-            });
-
-            rl.on('SIGINT', () => {
-                handleSignal('SIGINT (readline)');
-            });
-        }
-
-        // Prevent uncaught exceptions from crashing without saving progress
-        process.on('uncaughtException', (error) => {
-            console.error('\n\nUncaught exception:', error);
-            if (this.options.saveProgress) {
-                console.log('Saving progress before exit...');
-                this._saveProgress();
-            }
-            process.exit(1);
-        });
-
-        // Also handle exit event as a fallback
-        process.on('exit', (code) => {
-            if (code !== 0 && this.options.saveProgress && !saveInProgress) {
-                // Only save if exiting with an error code and not already saved
-                console.log('\nProcess exiting with code', code);
-                this._saveProgress();
-            }
-        });
+    saveProgress() {
+        if (!this.options.saveProgress) return false;
+        this._saveProgress();
+        return true;
     }
 
-    async tryPassword(password) {
-        if (this.decryptMode !== 'bruteForce') {
-            const cached = this.passwordCache.get(password);
-            if (cached !== undefined) {
-                return cached;
-            }
-        }
-
-        if (this.targetFileNotFound) {
-            throw new Error(`Target file ${this.options.targetFileName} not found in archive`);
-        }
-
+    _clearProgress() {
+        if (!this.options.saveProgress && !this.options.loadProgress) return;
         try {
-            // Add a tiny timeout to ensure signal handlers can run
-            await new Promise(resolve => setImmediate(resolve));
-
-            let result = await this.decryptFile(this.targetFile, password);
-            if (result.status === true) {
-                this.passwordCache.set(password, result);
-                return result;
-            }
-            if (result.status === false) {
-                if (result.message === 'password_error') {
-                    if (this.decryptMode !== 'bruteForce') {
-                        this.passwordCache.set(password, result);
-                    }
-                    return result;
-                } else if (result.message === 'unexpected_error' && !this.options.ignoreUnexpectedError) {
-                    console.error(`Unexpected error occurred while decrypting file with password ${password}: ${result.extra}`);
-                    return result;
-                }
-            }
-        } catch (error) {
-            console.error(error);
+            this.progressManager.clearProgress();
+        } catch (err) {
+            this.logger.warn('Failed to clear progress:', err.message);
         }
     }
 
-    checkOptions(options) {
-        if (Object.prototype.toString.call(options) !== '[object Object]') {
-            throw new Error('Options must be an object');
-        }
-        if (options.minLength !== undefined && options.maxLength !== undefined) {
-            if (options.minLength > options.maxLength) {
-                throw new Error('minLength must be less than or equal to maxLength');
+    tryPassword(password) {
+        try {
+            const result = this.decryptFile(this.targetFile, password);
+            if (result && typeof result.then === 'function') {
+                return result.catch(error => {
+                    this.logger.error(error);
+                    if (!this.options.ignoreUnexpectedError) throw error;
+                    return undefined;
+                });
             }
-        }
-        if (options.charset && CHARSET_PRESETS[options.charset]) {
-            options.charset = CHARSET_PRESETS[options.charset];
+            return result;
+        } catch (error) {
+            this.logger.error(error);
+            if (!this.options.ignoreUnexpectedError) throw error;
+            return undefined;
         }
     }
 
@@ -387,46 +445,52 @@ class ArchiveDecrypt {
     }
 
     getETA(attempts, total, offset = 0) {
-        if (!total || total === Infinity) return null;
+        if (!Number.isFinite(total) || total <= 0) return null;
         const actualAttempts = attempts - offset;
-        const speed = actualAttempts / (this.getElapsedTime() / 1000);
+        const elapsed = this.getElapsedTime() / 1000;
+        const speed = elapsed > 0 ? actualAttempts / elapsed : 0;
         const remaining = total - attempts;
         if (speed <= 0 || remaining <= 0) return null;
         const seconds = Math.ceil(remaining / speed);
-
-        // Format to readable time string
-        let result = '';
-        if (seconds >= 86400) {
-            const days = Math.floor(seconds / 86400);
-            result += `${days}d `;
-        }
-        if (seconds >= 3600) {
-            const hours = Math.floor((seconds % 86400) / 3600);
-            result += `${hours}h `;
-        }
-        if (seconds >= 60) {
-            const minutes = Math.floor((seconds % 3600) / 60);
-            result += `${minutes}m `;
-        }
-        const secs = seconds % 60;
-        result += `${secs}s`;
-
-        return result.trim();
+        return utils.formatETA(seconds);
     }
 
-    async _attack(options, passwordGenerator, total) {
-        this._validateAttackOptions(options);
-        this.options = Object.assign({}, this.options, options);
-        const { maxAttempts: _maxAttempts = Infinity, delay = 0, onAttempt, onSuccess, onFailure } = options;
-        // Fix: handle null or undefined from JSON serialization
-        const maxAttempts = (_maxAttempts === null || _maxAttempts === undefined || _maxAttempts === Infinity) ? Infinity : _maxAttempts;
+    _getReportedAttempts(mode, attempts) {
+        if (this.decryptMode === 'hybrid' && mode === 'bruteForce') {
+            return (this._internal.attempts.dictionary || 0) + attempts;
+        }
+        return attempts;
+    }
+
+    _getReportedElapsedSeconds() {
+        return ((this._elapsedBeforeCurrentPhase || 0) + this.getElapsedTime()) / 1000;
+    }
+
+    async _attack(options, passwordGenerator, total, { isLastPhase = true, shouldSkip = null } = {}) {
+        const {
+            maxAttempts: rawMaxAttempts = Infinity,
+            delay = 0,
+            onAttempt,
+            onSuccess,
+            onFailure,
+            onAbort,
+            signal
+        } = options;
+        // Handle null or undefined from JSON serialization
+        const maxAttempts = (rawMaxAttempts === null || rawMaxAttempts === undefined || rawMaxAttempts === Infinity) ? Infinity : rawMaxAttempts;
         const safeDelay = this.validateDelay(delay);
         const mode = this.decryptPhase || this.decryptMode;
 
-        await this.initializeTargetFile();
-        if (this.targetFileNotFound) {
-            console.error(`Target file ${this.options.targetFileName} not found in archive`);
-            if (onFailure) onFailure();
+        try {
+            await this.initializeTargetFile();
+        } catch (error) {
+            this.logger.error(`Failed to initialize target file: ${error.message}`);
+            // Keep progress for target-specific issues (e.g. typo in targetFileName) so it can be resumed later
+            if (!/target file|not encrypted|empty/i.test(error.message || '')) {
+                this._clearProgress();
+            }
+            const info = { elapsed: 0, speed: 0, attempts: this._getReportedAttempts(mode, 0) };
+            if (onFailure) onFailure(info);
             return null;
         }
 
@@ -435,162 +499,237 @@ class ArchiveDecrypt {
             startAttempts = this._internal.attempts[mode] || 0;
         } else if (this.options.loadProgress) {
             const loadedProgress = this.progressManager.loadProgress();
-            if (this._validateProgress(loadedProgress, mode, options)) {
-                // Restore complete internal data
+            if (this._validateProgress(loadedProgress, mode, this.options)) {
                 if (loadedProgress.data) {
-                    this._internal = { ...this._internal, ...loadedProgress.data };
-                    startAttempts = this._internal.attempts[mode] || 0;
+                    const restored = this._restoreProgressData(loadedProgress);
+                    if (restored) {
+                        this._internal = { ...this._internal, ...restored };
+                        startAttempts = this._internal.attempts[mode] || 0;
+                        this.logger.info(`Resuming from progress: ${startAttempts} attempts done`);
+                    } else {
+                        this.logger.warn('Progress data is malformed, starting from scratch');
+                        this._clearProgress();
+                        this._internal.attempts[mode] = 0;
+                    }
                 } else {
                     // Backward compatibility
                     startAttempts = loadedProgress.attempts || 0;
                     this._internal.attempts[mode] = startAttempts;
+                    this.logger.info(`Resuming from progress: ${startAttempts} attempts done`);
                 }
-                console.log(`Resuming from progress: ${startAttempts} attempts done`);
             } else if (loadedProgress) {
-                console.warn('Progress validation failed, starting from scratch');
-                this.progressManager.clearProgress();
-                this._internal.attempts[mode] = 0;
-            } else {
+                this.logger.warn('Progress validation failed, starting from scratch');
+                this._clearProgress();
                 this._internal.attempts[mode] = 0;
             }
-        } else {
-            this._internal.attempts[mode] = 0;
         }
 
         this.startTiming();
         const actualTotal = Math.min(total, maxAttempts);
         const generator = passwordGenerator(startAttempts);
-        let currentPasswordIndex = startAttempts;
+        let completed = startAttempts;
+        let progressCheckCounter = 0;
+        let lastYieldTime = Date.now();
+
+        const maybeSaveProgress = () => {
+            if (!this.options.saveProgress) return;
+            progressCheckCounter++;
+            if (progressCheckCounter >= PROGRESS_CHECK_INTERVAL || safeDelay > 0) {
+                progressCheckCounter = 0;
+                if (Date.now() - this.lastProgressSave > this.options.progressInterval) {
+                    this._saveProgress();
+                }
+            }
+        };
+
+        const finishAborted = () => {
+            this.stats.success = false;
+            if (this.options.saveProgress) {
+                this._saveProgress();
+            }
+            const info = {
+                elapsed: this._getReportedElapsedSeconds(),
+                speed: this.getSpeed(completed - startAttempts),
+                attempts: this._getReportedAttempts(mode, completed)
+            };
+            if (onAbort) onAbort(info);
+            return null;
+        };
+
+        if (signal && signal.aborted) {
+            return finishAborted();
+        }
 
         for (const password of generator) {
-            if (this._internal.attempts[mode] >= maxAttempts) break;
+            if (completed >= maxAttempts) break;
+            if (signal && signal.aborted) {
+                return finishAborted();
+            }
 
-            this._internal.attempts[mode]++;
-            currentPasswordIndex++;
-            this.stats.attempts = this._internal.attempts[mode];
+            // Time-sliced yield so signals/abort can be handled without limiting throughput
+            const now = Date.now();
+            if (now - lastYieldTime >= EVENT_LOOP_YIELD_INTERVAL_MS) {
+                lastYieldTime = now;
+                await new Promise(resolve => setImmediate(resolve));
+                if (signal && signal.aborted) {
+                    return finishAborted();
+                }
+            }
 
+            if (shouldSkip && shouldSkip(password)) {
+                completed++;
+                this._internal.attempts[mode] = completed;
+                this.stats.attempts = completed;
+                maybeSaveProgress();
+                continue;
+            }
+
+            const attemptNumber = completed + 1;
             if (onAttempt) {
-                const speed = this.getSpeed(this._internal.attempts[mode] - startAttempts);
-                const eta = this.getETA(this._internal.attempts[mode], actualTotal, startAttempts);
-                onAttempt(password, this._internal.attempts[mode], { speed, eta, total: actualTotal });
+                const self = this;
+                const info = {
+                    total: actualTotal,
+                    get speed() {
+                        return self.getSpeed(completed - startAttempts);
+                    },
+                    get eta() {
+                        return self.getETA(attemptNumber, actualTotal, startAttempts);
+                    }
+                };
+                onAttempt(password, attemptNumber, info);
+            }
+
+            if (signal && signal.aborted) {
+                return finishAborted();
             }
 
             try {
-                const result = await this.tryPassword(password);
+                let result = this.tryPassword(password);
+                if (result && typeof result.then === 'function') {
+                    result = await result;
+                }
+
                 if (result?.status === true) {
+                    completed++;
+                    this._internal.attempts[mode] = completed;
+                    this.stats.attempts = completed;
                     this.stats.success = true;
+                    const reportedAttempts = this._getReportedAttempts(mode, attemptNumber);
+                    const elapsed = this._getReportedElapsedSeconds();
+                    const speed = this.getSpeed(completed - startAttempts);
+                    this._clearProgress();
                     if (onSuccess) {
-                        const elapsed = this.getElapsedTime() / 1000;
-                        const speed = this.getSpeed(this._internal.attempts[mode] - startAttempts);
-                        onSuccess(password, this._internal.attempts[mode], { elapsed, speed });
+                        onSuccess(password, reportedAttempts, { elapsed, speed });
                     }
-                    if (this.options.saveProgress) this.progressManager.clearProgress();
                     return password;
                 }
+
                 if (result?.message === 'unexpected_error' && !this.options.ignoreUnexpectedError) {
-                    throw new Error(`Unexpected error: ${result.extra}`);
+                    throw new Error(`Unexpected error occurred while decrypting file with password ${password}: ${result.extra}`);
                 }
             } catch (error) {
-                console.error("ArchiveDecrypt encountered attack error:", error);
+                this.logger.error('ArchiveDecrypt encountered attack error:', error);
                 if (this.options.saveProgress) {
                     this._saveProgress();
                 }
-                if (onFailure) onFailure();
+                const info = {
+                    elapsed: this._getReportedElapsedSeconds(),
+                    speed: this.getSpeed(completed - startAttempts),
+                    attempts: this._getReportedAttempts(mode, completed)
+                };
+                if (onFailure) onFailure(info);
                 return null;
             }
 
-            if (this.options.saveProgress && Date.now() - this.lastProgressSave > this.options.progressInterval) {
-                this._saveProgress();
-            }
+            completed++;
+            this._internal.attempts[mode] = completed;
+            this.stats.attempts = completed;
+            maybeSaveProgress();
 
             if (safeDelay > 0) await new Promise(r => setTimeout(r, safeDelay));
         }
 
-        // Only count as failure mode if it's not hybrid mode's dictionary phase
-        if (!(this.decryptMode === 'hybrid' && mode === 'dictionary')) {
-            this.failureModeCount++;
-        }
-
-        if (this.failureModeCount >= this.failureModeLimit) {
-            this.stats.success = false;
-            if (onFailure) {
-                const elapsed = this.getElapsedTime() / 1000;
-                const speed = this.getSpeed(this._internal.attempts[mode] - startAttempts);
-                onFailure({ elapsed, speed, attempts: this._internal.attempts[mode] });
-            }
+        if (!isLastPhase) {
+            this._elapsedBeforeCurrentPhase = (this._elapsedBeforeCurrentPhase || 0) + this.getElapsedTime();
             if (this.options.saveProgress) {
-                if (this.decryptMode === 'hybrid' && mode === 'dictionary') {
-                    this._saveProgress();
-                } else {
-                    this.progressManager.clearProgress();
-                }
+                this._saveProgress();
             }
             return null;
         }
+
+        this.stats.success = false;
+        const info = {
+            elapsed: this._getReportedElapsedSeconds(),
+            speed: this.getSpeed(completed - startAttempts),
+            attempts: this._getReportedAttempts(mode, completed)
+        };
+        this._clearProgress();
+        if (onFailure) onFailure(info);
+        return null;
+    }
+
+    async _runDictionaryAttack({ isLastPhase = true, passwordArray = null } = {}) {
+        this.decryptPhase = 'dictionary';
+        const {
+            dictionary = [],
+            includeCommonPasswords = true,
+            commonPasswordsOptions = {}
+        } = this.options;
+
+        const list = passwordArray || this._buildCombinedPasswords(dictionary, includeCommonPasswords, commonPasswordsOptions);
+        if (!passwordArray) {
+            this._setDictionaryInfo(list, dictionary.length);
+        }
+
+        const shard = this.options._shard;
+        if (shard) {
+            const { index, count, startAttempt } = shard;
+            const rawMaxAttempts = this.options.maxAttempts;
+            const actualMaxAttempts = (rawMaxAttempts === null || rawMaxAttempts === undefined || rawMaxAttempts === Infinity) ? Infinity : rawMaxAttempts;
+            const globalLimit = actualMaxAttempts === Infinity ? list.length : Math.min(list.length, actualMaxAttempts);
+            const startGlobal = index + startAttempt * count;
+            let workerTotal = 0;
+            if (startGlobal < globalLimit) {
+                workerTotal = Math.floor((globalLimit - 1 - startGlobal) / count) + 1;
+            }
+            const passwordGenerator = (localStart = 0) => (function* () {
+                let g = startGlobal + localStart * count;
+                for (let yielded = localStart; g < globalLimit; yielded++, g += count) {
+                    yield list[g];
+                }
+            })();
+            return this._attack(this.options, passwordGenerator, workerTotal, { isLastPhase });
+        }
+
+        const total = list.length;
+        const passwordGenerator = (startIndex = 0) => (function* () {
+            for (let i = startIndex; i < list.length; i++) {
+                yield list[i];
+            }
+        })();
+
+        return this._attack(this.options, passwordGenerator, total, { isLastPhase });
     }
 
     async dictionaryAttack(options = {}) {
-        const {
-            dictionary = [],
-            maxAttempts = Infinity,
-            includeCommonPasswords = true,
-            commonPasswordsOptions = {}
-        } = options;
-
-        if (this.decryptMode !== 'hybrid') {
-            this.decryptMode = 'dictionary';
-        }
-        this.decryptPhase = 'dictionary';
-        this._resetAttemptsIfNotHybrid();
-
-        let combinedPasswords;
-        if (includeCommonPasswords) {
-            const commonPwds = commonPasswords.generateCommonPasswords(commonPasswordsOptions);
-            combinedPasswords = new Set([...dictionary, ...commonPwds]);
-        } else {
-            combinedPasswords = new Set(dictionary);
-        }
-
-        const passwordArray = [...combinedPasswords];
-        const total = passwordArray.length;
-
-        if (!this._internal.dictionaryInfo.hash) {
-            this._calculateDictionaryHash(dictionary, includeCommonPasswords, commonPasswordsOptions);
-        } else {
-            this._internal.total.dictionary = total;
-        }
-
-        const passwordGenerator = (startIndex = 0) => {
-            let index = startIndex;
-            const actualMaxAttempts = (maxAttempts === null || maxAttempts === undefined || maxAttempts === Infinity) ? Infinity : maxAttempts;
-            return {
-                [Symbol.iterator]: () => ({
-                    next: () => {
-                        const maxIndex = actualMaxAttempts === Infinity ? Infinity : actualMaxAttempts + startIndex;
-                        if (index < passwordArray.length && (actualMaxAttempts === Infinity || index < maxIndex)) {
-                            return { value: passwordArray[index++], done: false };
-                        }
-                        return { done: true };
-                    }
-                })
-            };
-        };
-        return this._attack(options, passwordGenerator, total);
+        this._beginAttack('dictionary', options);
+        return this._runDictionaryAttack({ isLastPhase: true });
     }
 
-    async bruteForceAttack(options = {}) {
-        if (this.decryptMode !== 'hybrid') {
-            this.decryptMode = 'bruteForce';
-        }
+    async _runBruteForceAttack({ isLastPhase = true, shouldSkip = null } = {}) {
         this.decryptPhase = 'bruteForce';
-        this._resetAttemptsIfNotHybrid();
+
+        const charset = this._getEffectiveCharset(this.options);
+        if (typeof charset !== 'string' || charset.length === 0) {
+            throw new Error('charset must be a non-empty string');
+        }
+        this.options.charset = charset;
 
         const {
-            charset = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',
-            minLength = 1,
-            maxLength = 10,
+            minLength = DEFAULT_OPTIONS.minLength,
+            maxLength = DEFAULT_OPTIONS.maxLength,
             maxAttempts = Infinity
-        } = options;
+        } = this.options;
 
         let total = 0;
         for (let i = minLength; i <= maxLength; i++) {
@@ -598,40 +737,81 @@ class ArchiveDecrypt {
         }
         this._internal.total.bruteForce = total;
 
+        const actualMaxAttempts = (maxAttempts === null || maxAttempts === undefined || maxAttempts === Infinity) ? Infinity : maxAttempts;
+        const shard = this.options._shard;
+
+        if (shard) {
+            const { index, count, startAttempt } = shard;
+            const globalLimit = actualMaxAttempts === Infinity ? total : Math.min(total, actualMaxAttempts);
+            const startGlobal = index + startAttempt * count;
+            let workerTotal;
+            if (!Number.isFinite(globalLimit)) {
+                workerTotal = Infinity;
+            } else if (startGlobal >= globalLimit) {
+                workerTotal = 0;
+            } else {
+                workerTotal = Math.floor((globalLimit - 1 - startGlobal) / count) + 1;
+            }
+            const passwordGenerator = (localStart = 0) => {
+                const remaining = workerTotal === Infinity ? Infinity : Math.max(0, workerTotal - localStart);
+                const firstIndex = startGlobal + localStart * count;
+                return utils.generatePasswords(charset, minLength, maxLength, remaining, firstIndex, count);
+            };
+            return this._attack(this.options, passwordGenerator, workerTotal, { isLastPhase, shouldSkip });
+        }
+
         const passwordGenerator = (startIndex = 0) => {
-            const actualMaxAttempts = (maxAttempts === null || maxAttempts === undefined || maxAttempts === Infinity) ? Infinity : maxAttempts;
-            const maxPasswords = actualMaxAttempts === Infinity ? Infinity : actualMaxAttempts + startIndex;
-            return utils.generatePasswords(charset, minLength, maxLength, maxPasswords, startIndex);
+            const remaining = actualMaxAttempts === Infinity ? Infinity : Math.max(0, actualMaxAttempts - startIndex);
+            return utils.generatePasswords(charset, minLength, maxLength, remaining, startIndex, 1);
         };
 
-        return this._attack(options, passwordGenerator, total);
+        return this._attack(this.options, passwordGenerator, total, { isLastPhase, shouldSkip });
+    }
+
+    async bruteForceAttack(options = {}) {
+        this._beginAttack('bruteForce', options);
+        return this._runBruteForceAttack({ isLastPhase: true });
     }
 
     async hybridAttack(options = {}) {
-        this.decryptMode = 'hybrid';
-        this.failureModeLimit = 2;
+        this._beginAttack('hybrid', options);
 
-        const { dictionary = [], includeCommonPasswords = true, commonPasswordsOptions = {} } = options;
-        this._calculateDictionaryHash(dictionary, includeCommonPasswords, commonPasswordsOptions);
+        const {
+            dictionary = [],
+            includeCommonPasswords = true,
+            commonPasswordsOptions = {}
+        } = this.options;
+
+        const dictionaryPasswords = this._buildCombinedPasswords(dictionary, includeCommonPasswords, commonPasswordsOptions);
+        this._setDictionaryInfo(dictionaryPasswords, dictionary.length);
+        const dictionarySet = this.options.skipDictionaryDuplicates ? new Set(dictionaryPasswords) : null;
 
         let hasValidProgress = false;
         if (this.options.loadProgress) {
             const loadedProgress = this.progressManager.loadProgress();
             if (loadedProgress?.mode === 'hybrid') {
-                if (this._validateProgress(loadedProgress, 'hybrid', options)) {
+                if (this._validateProgress(loadedProgress, 'hybrid', this.options)) {
                     if (loadedProgress.data) {
-                        this._internal = { ...this._internal, ...loadedProgress.data };
-                        this.decryptPhase = loadedProgress.decryptPhase || 'dictionary';
+                        const restored = this._restoreProgressData(loadedProgress);
+                        if (restored) {
+                            this._internal = { ...this._internal, ...restored };
+                            this.decryptPhase = loadedProgress.decryptPhase || 'dictionary';
+                            hasValidProgress = true;
+                            this.logger.info(`Resuming hybrid attack from ${this.decryptPhase} phase (dictionary: ${this._internal.attempts.dictionary}, bruteForce: ${this._internal.attempts.bruteForce})`);
+                        } else {
+                            this.logger.warn('Progress data is malformed, starting from scratch');
+                            this._clearProgress();
+                        }
                     } else {
                         this.decryptPhase = loadedProgress.decryptPhase || 'dictionary';
                         this._internal.attempts.dictionary = loadedProgress.dictAttempts || 0;
                         this._internal.attempts.bruteForce = loadedProgress.bruteAttempts || 0;
+                        hasValidProgress = true;
+                        this.logger.info(`Resuming hybrid attack from ${this.decryptPhase} phase (dictionary: ${this._internal.attempts.dictionary}, bruteForce: ${this._internal.attempts.bruteForce})`);
                     }
-                    hasValidProgress = true;
-                    console.log(`Resuming hybrid attack from ${this.decryptPhase} phase (dictionary: ${this._internal.attempts.dictionary}, bruteForce: ${this._internal.attempts.bruteForce})`);
-                } else if (loadedProgress) {
-                    console.warn('Hybrid progress validation failed, starting from scratch');
-                    this.progressManager.clearProgress();
+                } else {
+                    this.logger.warn('Hybrid progress validation failed, starting from scratch');
+                    this._clearProgress();
                 }
             }
         }
@@ -643,19 +823,22 @@ class ArchiveDecrypt {
 
         // Check if dictionary attack was not completed even if decryptPhase says bruteForce
         if (this._internal.attempts.dictionary < this._internal.total.dictionary) {
-            console.log(`Dictionary attack not completed (${this._internal.attempts.dictionary}/${this._internal.total.dictionary}), finishing it first...`);
+            this.logger.info(`Dictionary attack not completed (${this._internal.attempts.dictionary}/${this._internal.total.dictionary}), finishing it first...`);
             this.decryptPhase = 'dictionary';
-        } else if (!this.decryptPhase) {
-            this.decryptPhase = 'dictionary';
+        } else {
+            this.decryptPhase = 'bruteForce';
         }
 
         if (this.decryptPhase === 'dictionary') {
-            const dictResult = await this.dictionaryAttack(options);
+            const dictResult = await this._runDictionaryAttack({ isLastPhase: false, passwordArray: dictionaryPasswords });
             if (dictResult) return dictResult;
+            if (this.options.signal?.aborted) return null;
+            this.logger.info('Dictionary attack failed, moving to bruteForce attack');
         }
 
         this.decryptPhase = 'bruteForce';
-        return this.bruteForceAttack(options);
+        const shouldSkip = dictionarySet ? (pwd) => dictionarySet.has(pwd) : null;
+        return this._runBruteForceAttack({ isLastPhase: true, shouldSkip });
     }
 }
 

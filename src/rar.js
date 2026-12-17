@@ -3,85 +3,105 @@ const fs = require('fs');
 const ArchiveDecrypt = require('./ArchiveDecrypt');
 
 class RarDecrypt extends ArchiveDecrypt {
-    constructor(rarPath) {
-        super(rarPath);
-        this.buffer = Uint8Array.from(fs.readFileSync(rarPath)).buffer;
-        this.targetFile = null;
-        this.targetFileInitialized = false;
+    constructor(rarPath, globalOptions = {}) {
+        super(rarPath, globalOptions);
+        const fileBuffer = fs.readFileSync(rarPath);
+        // Avoid an extra copy when the Buffer already owns its exact ArrayBuffer
+        this.buffer = (fileBuffer.byteOffset === 0 && fileBuffer.byteLength === fileBuffer.buffer.byteLength)
+            ? fileBuffer.buffer
+            : fileBuffer.buffer.slice(fileBuffer.byteOffset, fileBuffer.byteOffset + fileBuffer.byteLength);
         this.rarExtractor = null;
     }
 
     async initializeTargetFile() {
-        if (this.targetFileInitialized) return;
-
-        try {
-            const extractor = await unrar.createExtractorFromData({
+        if (!this.rarExtractor) {
+            this.rarExtractor = await unrar.createExtractorFromData({
                 data: this.buffer
             });
-            this.rarExtractor = extractor;
+        }
 
-            const list = extractor.getFileList();
-            const fileHeaders = [...list.fileHeaders];
-
-            let smallestSize = Infinity;
-            let targetFile = null;
-            for (const header of fileHeaders) {
-                if (!header.flags.directory && header.flags.encrypted) {
-                    if (this.options.targetFileName && header.name === this.options.targetFileName) {
-                        targetFile = header.name;
-                        smallestSize = header.packSize;
-                        break;
-                    } else if (!this.options.targetFileName) {
-                        if (header.packSize < smallestSize) {
-                            smallestSize = header.packSize;
-                            targetFile = header.name;
-                        }
-                    }
-                }
+        let list;
+        try {
+            list = this.rarExtractor.getFileList();
+        } catch (error) {
+            if (error.reason === 'ERAR_MISSING_PASSWORD' || error.reason === 'ERAR_BAD_PASSWORD') {
+                throw new Error('Header-encrypted RAR archives are not supported');
             }
-            if (this.options.targetFileName && !targetFile) {
-                this.targetFileNotFound = true;
-                this.targetFileInitialized = true;
+            throw error;
+        }
+        if (list.arcHeader?.flags?.headerEncrypted) {
+            throw new Error('Header-encrypted RAR archives are not supported');
+        }
+
+        const fileHeaders = [...list.fileHeaders];
+        const allFiles = fileHeaders.filter(header => !header.flags.directory);
+        const encryptedFiles = allFiles.filter(header => header.flags.encrypted);
+
+        if (this.options.targetFileName) {
+            const target = allFiles.find(header => header.name === this.options.targetFileName);
+            if (!target) {
                 throw new Error(`Target file ${this.options.targetFileName} not found in archive`);
             }
-            this.targetFile = targetFile;
-            console.log(`Target encrypted file found: ${targetFile} (size: ${smallestSize})`);
-            this.targetFileInitialized = true;
-        } catch (error) {
-            console.error('Error initializing target file:', error.message);
-            this.targetFileInitialized = true;
+            if (!target.flags.encrypted) {
+                throw new Error(`Target file ${this.options.targetFileName} is not encrypted`);
+            }
+            if (target.unpSize === 0) {
+                throw new Error(`Target file ${this.options.targetFileName} is empty and cannot be used for reliable password verification`);
+            }
+            this.targetFile = target.name;
+            this.logger.info(`Target encrypted file found: ${target.name} (size: ${target.packSize})`);
+            return;
         }
+
+        let smallestCost = Infinity;
+        let targetFile = null;
+        for (const header of encryptedFiles) {
+            if (header.unpSize === 0) continue;
+            const cost = header.packSize + header.unpSize;
+            if (cost < smallestCost) {
+                smallestCost = cost;
+                targetFile = header.name;
+            }
+        }
+
+        if (!targetFile) {
+            throw new Error('No non-empty encrypted files found in archive');
+        }
+        this.targetFile = targetFile;
+        this.logger.info(`Target encrypted file found: ${targetFile} (size: ${smallestCost})`);
     }
 
-    async decryptFile(file, password) {
+    decryptFile(file, password) {
         try {
-            const result = await this.rarExtractor.extract({
+            const result = this.rarExtractor.extract({
                 files: [file],
                 password: password
             });
-            // IMPORTANT: if ignore this step, the error will not be thrown, and the password will be considered as correct
-            let files = [...result.files];
+            // IMPORTANT: if we ignore iterating the generator, extraction errors are not thrown
+            // and a wrong password would be considered correct.
+            for (const _extractedFile of result.files) {
+                // consume generator to force extraction and CRC verification
+            }
             return {
                 status: true,
                 file,
                 message: 'success'
-            }
+            };
         } catch (error) {
-            if (error.reason === 'ERAR_BAD_PASSWORD') {
+            if (error.reason === 'ERAR_BAD_PASSWORD' || error.reason === 'ERAR_MISSING_PASSWORD') {
                 return {
                     status: false,
                     file,
                     message: 'password_error'
-                }
-            } else {
-                console.error('Error during extraction:', error.reason, error.message);
-                return {
-                    status: false,
-                    file,
-                    message: 'unexpected_error',
-                    extra: error.message
-                }
+                };
             }
+            this.logger.error('Error during extraction:', error.reason, error.message);
+            return {
+                status: false,
+                file,
+                message: 'unexpected_error',
+                extra: error.message
+            };
         }
     }
 }
