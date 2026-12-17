@@ -117,8 +117,10 @@ function addCommonOptions(cmd) {
         .option('--quiet', 'Quiet mode, only show final result', false)
         .option('--no-save-progress', 'Disable progress saving for resume')
         .option('--no-load-progress', 'Disable loading saved progress')
+        .option('--progress-dir <dir>', 'Directory for progress files')
         .option('--progress-interval <ms>', 'Progress save interval in milliseconds', parseInteger, 60000)
         .option('--workers <number>', 'Number of parallel worker threads', parseInteger, 1)
+        .option('--no-skip-duplicates', 'Do not skip dictionary passwords during the brute-force phase')
         .option('--no-common-passwords', 'Disable common passwords generation');
 }
 
@@ -132,13 +134,18 @@ function createBaseOptions(options) {
         loadProgress: options.loadProgress,
         progressInterval: options.progressInterval,
         workers: options.workers,
+        skipDictionaryDuplicates: options.skipDictionaryDuplicates,
         includeCommonPasswords: options.commonPasswords !== false,
         ...createCallbacks(options)
     };
 }
 
-function createDecryptor(archivePath) {
-    const decryptor = new ArchiveDecryptWrapper(archivePath);
+function createDecryptor(archivePath, options = {}) {
+    const globalOptions = {};
+    if (options.progressDir) {
+        globalOptions.progressDir = options.progressDir;
+    }
+    const decryptor = new ArchiveDecryptWrapper(archivePath, globalOptions);
     activeDecryptor = decryptor;
     return decryptor;
 }
@@ -218,7 +225,7 @@ addCommonOptions(program
         ]);
 
         const dict = readDictionary(dictionary);
-        const archiveDecrypt = createDecryptor(archive);
+        const archiveDecrypt = createDecryptor(archive, options);
 
         console.log(`Starting dictionary attack with ${dict.length} passwords from file...`);
         logCommonPasswordStatus(options);
@@ -240,7 +247,7 @@ addCommonOptions(program
     .action((archive, options) => execute(async () => {
         validateFiles([{ path: archive, desc: 'Archive file' }]);
 
-        const archiveDecrypt = createDecryptor(archive);
+        const archiveDecrypt = createDecryptor(archive, options);
 
         console.log(`Starting brute force attack...`);
         logCharsetAndLength(options);
@@ -269,7 +276,7 @@ addCommonOptions(program
         ]);
 
         const dict = readDictionary(dictionary);
-        const archiveDecrypt = createDecryptor(archive);
+        const archiveDecrypt = createDecryptor(archive, options);
 
         console.log(`Starting hybrid attack...`);
         console.log(`Dictionary: ${dict.length} passwords from file`);

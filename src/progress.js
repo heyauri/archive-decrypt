@@ -23,7 +23,7 @@ class ProgressManager {
             timestamp: Date.now(),
             archivePath: this.archivePath
         };
-        const tmpFile = `${this.progressFile}.tmp-${process.pid}`;
+        const tmpFile = `${this.progressFile}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
         // Atomic write: write to a temporary file then rename to avoid corrupted progress
         try {

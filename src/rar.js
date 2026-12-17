@@ -5,12 +5,23 @@ const ArchiveDecrypt = require('./ArchiveDecrypt');
 class RarDecrypt extends ArchiveDecrypt {
     constructor(rarPath, globalOptions = {}) {
         super(rarPath, globalOptions);
-        const fileBuffer = fs.readFileSync(rarPath);
-        // Avoid an extra copy when the Buffer already owns its exact ArrayBuffer
-        this.buffer = (fileBuffer.byteOffset === 0 && fileBuffer.byteLength === fileBuffer.buffer.byteLength)
-            ? fileBuffer.buffer
-            : fileBuffer.buffer.slice(fileBuffer.byteOffset, fileBuffer.byteOffset + fileBuffer.byteLength);
+        const providedBuffer = globalOptions && globalOptions.archiveBuffer;
+        if (providedBuffer instanceof ArrayBuffer
+            || (typeof SharedArrayBuffer !== 'undefined' && providedBuffer instanceof SharedArrayBuffer)) {
+            this.buffer = providedBuffer;
+        } else if (ArrayBuffer.isView(providedBuffer)) {
+            this.buffer = (providedBuffer.byteOffset === 0 && providedBuffer.byteLength === providedBuffer.buffer.byteLength)
+                ? providedBuffer.buffer
+                : providedBuffer.buffer.slice(providedBuffer.byteOffset, providedBuffer.byteOffset + providedBuffer.byteLength);
+        } else {
+            const fileBuffer = fs.readFileSync(rarPath);
+            // Avoid an extra copy when the Buffer already owns its exact ArrayBuffer
+            this.buffer = (fileBuffer.byteOffset === 0 && fileBuffer.byteLength === fileBuffer.buffer.byteLength)
+                ? fileBuffer.buffer
+                : fileBuffer.buffer.slice(fileBuffer.byteOffset, fileBuffer.byteOffset + fileBuffer.byteLength);
+        }
         this.rarExtractor = null;
+        this.isSyncDecryptor = true;
     }
 
     async initializeTargetFile() {

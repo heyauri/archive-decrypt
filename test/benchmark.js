@@ -62,5 +62,34 @@ function runZipBenchmark() {
     }
 }
 
-runGeneratorBenchmark();
-runZipBenchmark();
+async function runAttackBenchmark() {
+    const fixture = path.join(__dirname, '..', 'files', 'test3.zip');
+    if (!fs.existsSync(fixture)) {
+        console.log('End-to-end attack benchmark skipped: files/test3.zip not found');
+        return;
+    }
+    const ZipDecrypt = require('../src/zip');
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-decrypt-bench-attack-'));
+    try {
+        const decryptor = new ZipDecrypt(fixture, { silent: true, progressDir: path.join(tempDir, 'progress') });
+        const dictionary = Array.from({ length: 100000 }, (_, index) => `wrong-${index}`);
+        const start = process.hrtime.bigint();
+        const result = await decryptor.dictionaryAttack({
+            dictionary,
+            includeCommonPasswords: false,
+            saveProgress: false,
+            loadProgress: false
+        });
+        const seconds = Number(process.hrtime.bigint() - start) / 1e9;
+        const attemptsPerSec = dictionary.length / seconds;
+        console.log(`ZIP end-to-end dictionary attack: ${dictionary.length} attempts in ${seconds.toFixed(3)}s -> ${Math.round(attemptsPerSec).toLocaleString()} attempts/s (result=${result})`);
+    } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+}
+
+(async () => {
+    runGeneratorBenchmark();
+    runZipBenchmark();
+    await runAttackBenchmark();
+})();

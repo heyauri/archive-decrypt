@@ -14,7 +14,8 @@
   },
   "scripts": {
     "test": "node --test test/",
-    "bench": "node test/benchmark.js"
+    "bench": "node test/benchmark.js",
+    "typecheck": "tsc --noEmit --strict --skipLibCheck index.d.ts"
   },
   "engines": {
     "node": ">=18"
@@ -33,5 +34,8 @@
     "adm-zip": "^0.6.1",
     "commander": "^12.0.0",
     "node-unrar-js": "^2.0.2"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
   }
 }

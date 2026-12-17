@@ -258,10 +258,14 @@ All attack methods support these options:
 - `saveProgress`: Enable progress saving for resume (default: false for API, enabled by default in CLI; disable with `--no-save-progress`)
 - `loadProgress`: Load and resume from saved progress (default: false for API, enabled by default in CLI; disable with `--no-load-progress`)
 - `progressInterval`: Progress save interval in milliseconds (default: 60000)
-- `workers`: Number of parallel worker threads (default: 1, CLI: `--workers <number>`). In worker mode `onAttempt` is throttled (about every 200ms) while `onSuccess`/`onFailure`/`onAbort` are still invoked normally in the parent process.
+- `workers`: Number of parallel worker threads (default: 1, CLI: `--workers <number>`). Workers reuse a pool across hybrid phases, share the archive buffer and receive dictionary shards. In worker mode `onAttempt` is throttled (about every 200ms); provide `onProgress` for an explicit throttled progress callback in both single-thread and worker modes.
+- `multiFileValidate`: For ZIP archives, cross-check candidates that pass the target file's ZipCrypto header against up to two additional encrypted file headers, reducing false-positive full decompressions (default: true)
 - `signal`: Optional `AbortSignal` used to cancel an attack. Progress is saved before returning and `onAbort` is called.
 - `--no-common-passwords`: Disable automatic generation of common passwords (CLI only)
+- `--progress-dir <dir>`: Directory used to store progress files (CLI only)
+- `--no-skip-duplicates`: Disable skipping dictionary passwords during the brute-force phase (CLI only)
 - `onAttempt`: Callback function called for each attempt. Receives parameters: (password, attempts, { speed, eta, total })
+- `onProgress`: Optional throttled progress callback (about every 200ms). Receives the same parameters as `onAttempt`; in worker mode it is used instead of `onAttempt` when provided
 - `onSuccess`: Callback function called when password is found. Receives parameters: (password, attempts, { elapsed, speed })
 - `onFailure`: Callback function called when password is not found. Receives parameters: ({ elapsed, speed, attempts })
 - `onAbort`: Callback function called when the attack is cancelled via `signal`. Receives parameters: ({ elapsed, speed, attempts })
@@ -308,8 +312,8 @@ const archiveDecrypt = new ArchiveDecrypt('encrypted.zip', {
 - **RAR vs ZIP**: ZIP files are generally faster to verify than RAR files
 - **Character Set Size**: Smaller character sets will result in faster brute force attacks
 - **Password Length**: The number of combinations grows exponentially with password length
-- **Parallel Workers**: Use `--workers <n>` (or the `workers` option) to split dictionary/brute-force work across CPU cores
-- **ZIP Fast Path**: Wrong ZIP passwords are rejected with a lightweight ZipCrypto header check, and only candidates passing the header check are fully decompressed and CRC-verified
+- **Parallel Workers**: Use `--workers <n>` (or the `workers` option) to split dictionary/brute-force work across CPU cores. The worker pool is reused across hybrid phases, archive data is shared via `SharedArrayBuffer`, and dictionary shards are passed per worker instead of cloning the full wordlist
+- **ZIP Fast Path**: Wrong ZIP passwords are rejected with a lightweight ZipCrypto header check; candidates passing the header check are cross-checked against additional encrypted file headers (when available) and verified with a built-in decrypt/inflate/CRC32 path instead of adm-zip's exception-heavy path
 
 ## Security Note
 
@@ -402,6 +406,14 @@ Before resuming, the tool validates that:
 - **Hybrid attacks**: All of the above
 
 If validation fails, the old progress is cleared and a new attack starts.
+
+## Development
+
+```bash
+npm test        # Run the automated test suite (node:test)
+npm run bench   # Run micro benchmarks (ZIP fast path, attack loop)
+npm run typecheck
+```
 
 ## License
 

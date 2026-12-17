@@ -1,3 +1,4 @@
+const fs = require('fs');
 const path = require('path');
 const { Worker } = require('worker_threads');
 const ArchiveDecrypt = require('./ArchiveDecrypt');
@@ -18,6 +19,14 @@ class ParallelRunner {
             dictionary: [],
             bruteForce: []
         };
+        this._dictionaryPasswords = null;
+        this._poolWorkers = [];
+        this._pool = null;
+        this._countsBuffer = null;
+        this._counts = null;
+        this._sharedArchive = null;
+        this._targetLogged = false;
+        this._requestCounter = 0;
     }
 
     _sum(values) {
@@ -62,6 +71,66 @@ class ParallelRunner {
         return this._saveSnapshot(this.currentPhase);
     }
 
+    _readSharedArchive() {
+        if (this._sharedArchive) return this._sharedArchive;
+        const data = fs.readFileSync(this.archivePath);
+        const shared = new SharedArrayBuffer(data.byteLength);
+        new Uint8Array(shared).set(data);
+        this._sharedArchive = shared;
+        return shared;
+    }
+
+    _ensurePool() {
+        if (this._poolWorkers.length > 0) return;
+
+        const workerCount = this.workerCount;
+        this._countsBuffer = new SharedArrayBuffer(workerCount * 2 * 8);
+        this._counts = new Float64Array(this._countsBuffer);
+        const archiveBuffer = this._readSharedArchive();
+        const workerGlobalOptions = {
+            silent: true,
+            progressDir: this.globalOptions.progressDir,
+            archiveBuffer
+        };
+
+        for (let i = 0; i < workerCount; i++) {
+            const worker = new Worker(WORKER_SCRIPT, {
+                workerData: {
+                    archivePath: this.archivePath,
+                    globalOptions: workerGlobalOptions,
+                    countsBuffer: this._countsBuffer,
+                    workerCount
+                }
+            });
+            const entry = { worker, handler: null };
+            worker.on('message', (msg) => {
+                if (entry.handler) entry.handler(msg);
+            });
+            worker.on('error', (error) => {
+                if (entry.handler) entry.handler({ type: 'workerError', error });
+                else this.logger.warn('Worker error:', error.message);
+            });
+            worker.on('exit', (code) => {
+                if (entry.handler) entry.handler({ type: 'workerExit', code });
+            });
+            this._poolWorkers.push(entry);
+        }
+        this._pool = true;
+    }
+
+    async _terminatePool() {
+        const entries = this._poolWorkers;
+        this._poolWorkers = [];
+        this._pool = null;
+        this._counts = null;
+        this._countsBuffer = null;
+        this._sharedArchive = null;
+        for (const entry of entries) {
+            entry.handler = null;
+        }
+        await Promise.allSettled(entries.map(entry => entry.worker.terminate()));
+    }
+
     async _runPhase(phase) {
         const coordinator = this.coordinator;
         const opts = coordinator.options;
@@ -80,9 +149,15 @@ class ParallelRunner {
         const progressTotal = Math.min(total, maxAttempts);
         const phaseStartTime = Date.now();
         const phaseStartAttempts = this._sum(startAttemptsArray);
+        const phaseOffset = phase === 'dictionary' ? 0 : workerCount;
         let lastEmitTime = 0;
 
-        const workers = [];
+        this._ensurePool();
+        for (let i = 0; i < workerCount; i++) {
+            this._counts[phaseOffset + i] = startAttemptsArray[i];
+        }
+
+        const requestId = ++this._requestCounter;
         let settled = false;
         let finishedCount = 0;
         let resolvePhase;
@@ -93,17 +168,15 @@ class ParallelRunner {
         });
 
         let onAbortSignal;
-        const cleanupWorkers = async () => {
-            await Promise.allSettled(workers.map(worker => worker.terminate()));
-            workers.length = 0;
-        };
-        const finish = async (result, isError = false) => {
+        const finish = (result, isError = false) => {
             if (settled) return;
             settled = true;
             if (signal && onAbortSignal) {
                 signal.removeEventListener('abort', onAbortSignal);
             }
-            await cleanupWorkers();
+            for (const entry of this._poolWorkers) {
+                entry.handler = null;
+            }
             if (isError) rejectPhase(result);
             else resolvePhase(result);
         };
@@ -115,6 +188,9 @@ class ParallelRunner {
             finish({ aborted: true });
             return promise;
         }
+        if (signal) {
+            signal.addEventListener('abort', onAbortSignal, { once: true });
+        }
 
         const baseWorkerOptions = {
             ...opts,
@@ -124,45 +200,51 @@ class ParallelRunner {
             skipDictionaryDuplicates: false
         };
         delete baseWorkerOptions.onAttempt;
+        delete baseWorkerOptions.onProgress;
         delete baseWorkerOptions.onSuccess;
         delete baseWorkerOptions.onFailure;
         delete baseWorkerOptions.onAbort;
         delete baseWorkerOptions.signal;
-        if (phase === 'bruteForce') {
-            delete baseWorkerOptions.dictionary;
-        }
-        const workerGlobalOptions = {
-            silent: true,
-            progressDir: this.globalOptions.progressDir
-        };
 
-        if (signal) {
-            signal.addEventListener('abort', onAbortSignal, { once: true });
-        }
+        const globalLimit = Number.isFinite(progressTotal) ? progressTotal : Infinity;
+        const dictionaryList = this._dictionaryPasswords;
+        const workerSettled = new Array(workerCount).fill(false);
 
         for (let i = 0; i < workerCount; i++) {
-            const workerOptions = {
-                ...baseWorkerOptions,
-                _shard: {
-                    index: i,
-                    count: workerCount,
-                    startAttempt: startAttemptsArray[i]
+            let workerOptions;
+            if (phase === 'dictionary') {
+                const slice = [];
+                if (dictionaryList) {
+                    for (let index = i; index < globalLimit && index < dictionaryList.length; index += workerCount) {
+                        slice.push(dictionaryList[index]);
+                    }
                 }
-            };
-            const worker = new Worker(WORKER_SCRIPT, {
-                workerData: {
-                    archivePath: this.archivePath,
-                    phase,
-                    options: workerOptions,
-                    startAttempt: startAttemptsArray[i],
-                    globalOptions: workerGlobalOptions
-                }
-            });
-            workers.push(worker);
-            let workerSettled = false;
+                workerOptions = {
+                    ...baseWorkerOptions,
+                    dictionary: slice,
+                    includeCommonPasswords: false,
+                    _shard: {
+                        index: 0,
+                        count: 1,
+                        startAttempt: startAttemptsArray[i]
+                    }
+                };
+            } else {
+                delete baseWorkerOptions.dictionary;
+                workerOptions = {
+                    ...baseWorkerOptions,
+                    _shard: {
+                        index: i,
+                        count: workerCount,
+                        startAttempt: startAttemptsArray[i]
+                    }
+                };
+            }
 
-            worker.on('message', (msg) => {
+            const entry = this._poolWorkers[i];
+            entry.handler = (msg) => {
                 if (settled || !msg || typeof msg !== 'object') return;
+                if (msg.requestId !== undefined && msg.requestId !== requestId) return;
 
                 if (msg.type === 'progress') {
                     const attempts = (Number.isFinite(msg.attempts) && msg.attempts >= 0)
@@ -176,7 +258,8 @@ class ParallelRunner {
                         this._saveSnapshot(phase);
                     }
 
-                    if (opts.onAttempt && now - lastEmitTime >= ATTEMPT_EMIT_INTERVAL_MS) {
+                    const progressCallback = opts.onProgress || opts.onAttempt;
+                    if (progressCallback && now - lastEmitTime >= ATTEMPT_EMIT_INTERVAL_MS) {
                         lastEmitTime = now;
                         const phaseAttempts = this._sum(startAttemptsArray);
                         const elapsed = (now - phaseStartTime) / 1000;
@@ -187,21 +270,33 @@ class ParallelRunner {
                         if (Number.isFinite(progressTotal) && remaining > 0 && Number(speed) > 0) {
                             eta = utils.formatETA(Math.ceil(remaining / Number(speed)));
                         }
-                        opts.onAttempt(msg.password || '', phaseAttempts, {
+                        progressCallback(msg.password || '', phaseAttempts, {
                             speed,
                             eta,
                             total: progressTotal
                         });
                     }
+                } else if (msg.type === 'target') {
+                    if (!this._targetLogged) {
+                        this._targetLogged = true;
+                        this.logger.info(`Target file found: ${msg.target}`);
+                    }
                 } else if (msg.type === 'success') {
-                    workerSettled = true;
+                    workerSettled[i] = true;
+                    // Sync final counts from shared memory so other workers' attempts are not undercounted
+                    for (let w = 0; w < workerCount; w++) {
+                        const shared = this._counts[phaseOffset + w];
+                        if (Number.isFinite(shared) && shared >= startAttemptsArray[w]) {
+                            startAttemptsArray[w] = shared;
+                        }
+                    }
                     startAttemptsArray[i] = (Number.isFinite(msg.attempts) && msg.attempts >= 0)
                         ? msg.attempts
                         : startAttemptsArray[i];
                     this._updateInternalAttempts();
                     finish({ found: true, password: msg.password });
                 } else if (msg.type === 'done') {
-                    workerSettled = true;
+                    workerSettled[i] = true;
                     startAttemptsArray[i] = (Number.isFinite(msg.attempts) && msg.attempts >= 0)
                         ? msg.attempts
                         : startAttemptsArray[i];
@@ -211,26 +306,25 @@ class ParallelRunner {
                         finish({ found: false });
                     }
                 } else if (msg.type === 'error') {
-                    workerSettled = true;
+                    workerSettled[i] = true;
                     finish(new Error(msg.message || 'Worker error'), true);
-                }
-            });
-
-            worker.on('error', (error) => {
-                finish(error, true);
-            });
-
-            worker.on('exit', (code) => {
-                if (settled) return;
-                if (code !== 0) {
-                    finish(new Error(`Worker ${i} exited with code ${code}`), true);
-                    return;
-                }
-                setImmediate(() => {
-                    if (!settled && !workerSettled) {
-                        finish(new Error(`Worker ${i} exited without result`), true);
+                } else if (msg.type === 'workerError') {
+                    finish(msg.error || new Error('Worker error'), true);
+                } else if (msg.type === 'workerExit') {
+                    if (!workerSettled[i]) {
+                        finish(new Error(`Worker ${i} exited unexpectedly with code ${msg.code}`), true);
                     }
-                });
+                }
+            };
+
+            entry.worker.postMessage({
+                type: 'run',
+                requestId,
+                phase,
+                options: workerOptions,
+                startAttempt: startAttemptsArray[i],
+                workerIndex: i,
+                phaseOffset
             });
         }
 
@@ -244,30 +338,17 @@ class ParallelRunner {
         const workerCount = opts.workers;
         this.workerCount = workerCount;
         const signal = opts.signal;
-        const { onAttempt, onSuccess, onFailure, onAbort } = opts;
+        const { onSuccess, onFailure, onAbort } = opts;
 
+        let dictionaryPasswords = null;
         if (mode === 'dictionary' || mode === 'hybrid') {
-            const {
-                dictionary = [],
-                includeCommonPasswords = true,
-                commonPasswordsOptions = {}
-            } = opts;
-            const dictionaryPasswords = coordinator._buildCombinedPasswords(dictionary, includeCommonPasswords, commonPasswordsOptions);
-            coordinator._setDictionaryInfo(dictionaryPasswords, dictionary.length);
+            dictionaryPasswords = coordinator._getDictionaryPasswords();
         }
         if (mode === 'bruteForce' || mode === 'hybrid') {
-            const charset = coordinator._getEffectiveCharset(opts);
-            if (typeof charset !== 'string' || charset.length === 0) {
-                throw new Error('charset must be a non-empty string');
-            }
-            opts.charset = charset;
-            const { minLength = 1, maxLength = 10 } = opts;
-            let total = 0;
-            for (let i = minLength; i <= maxLength; i++) {
-                total += Math.pow(charset.length, i);
-            }
-            coordinator._internal.total.bruteForce = total;
+            coordinator._getBruteForceTotal();
         }
+        this._dictionaryPasswords = dictionaryPasswords;
+        this._targetLogged = false;
 
         const workerAttempts = {
             dictionary: new Array(workerCount).fill(0),
@@ -346,7 +427,11 @@ class ParallelRunner {
         this.logger.info(`Running ${mode} attack with ${workerCount} worker threads...`);
 
         if (signal && signal.aborted) {
-            return handleAbort(phase);
+            this._saveSnapshot(phase);
+            const info = finalInfo();
+            if (onAbort) onAbort(info);
+            await this._terminatePool();
+            return null;
         }
 
         try {
@@ -372,6 +457,9 @@ class ParallelRunner {
         } catch (error) {
             this._saveSnapshot(this.currentPhase || phase);
             throw error;
+        } finally {
+            await this._terminatePool();
+            this._dictionaryPasswords = null;
         }
     }
 }

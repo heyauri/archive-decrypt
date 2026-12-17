@@ -40,8 +40,10 @@ declare namespace ArchiveDecrypt {
         loadProgress?: boolean;
         progressInterval?: number;
         workers?: number;
+        multiFileValidate?: boolean;
         signal?: AbortSignal;
         onAttempt?: (password: string, attempts: number, info: AttemptInfo) => void;
+        onProgress?: (password: string, attempts: number, info: AttemptInfo) => void;
         onSuccess?: (password: string, attempts: number, info: SuccessInfo) => void;
         onFailure?: (info: FailureInfo) => void;
         onAbort?: (info: AbortInfo) => void;

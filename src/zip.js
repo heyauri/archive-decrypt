@@ -1,4 +1,5 @@
 const fs = require('fs');
+const zlib = require('zlib');
 const AdmZip = require('adm-zip');
 const ArchiveDecrypt = require('./ArchiveDecrypt');
 
@@ -6,8 +7,9 @@ const AES_METHOD = 99;
 const STORED_METHOD = 0;
 const DEFLATED_METHOD = 8;
 const LOCAL_HEADER_SIGNATURE = 0x04034b50;
+const hasNativeCrc32 = typeof zlib.crc32 === 'function';
 
-// CRC32 lookup table used by ZipCrypto key derivation
+// CRC32 lookup table used by ZipCrypto key derivation and fallback CRC calculation
 const CRC_TABLE = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
     let c = n;
@@ -17,13 +19,42 @@ for (let n = 0; n < 256; n++) {
     CRC_TABLE[n] = c >>> 0;
 }
 
+function computeCrc32(buffer) {
+    if (hasNativeCrc32) {
+        return zlib.crc32(buffer) >>> 0;
+    }
+    let crc = 0xffffffff;
+    for (let i = 0; i < buffer.length; i++) {
+        crc = CRC_TABLE[(crc ^ buffer[i]) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+}
+
+function resolveArchiveBuffer(archiveBuffer) {
+    if (!archiveBuffer) return null;
+    if (Buffer.isBuffer(archiveBuffer)) return archiveBuffer;
+    if (archiveBuffer instanceof ArrayBuffer
+        || (typeof SharedArrayBuffer !== 'undefined' && archiveBuffer instanceof SharedArrayBuffer)) {
+        return Buffer.from(archiveBuffer);
+    }
+    if (ArrayBuffer.isView(archiveBuffer)) {
+        return Buffer.from(archiveBuffer.buffer, archiveBuffer.byteOffset, archiveBuffer.byteLength);
+    }
+    return null;
+}
+
 class ZipDecrypt extends ArchiveDecrypt {
     constructor(zipPath, globalOptions = {}) {
         super(zipPath, globalOptions);
-        this.zipBuffer = fs.readFileSync(zipPath);
+        const providedBuffer = resolveArchiveBuffer(globalOptions && globalOptions.archiveBuffer);
+        this.zipBuffer = providedBuffer || fs.readFileSync(zipPath);
         this.zip = new AdmZip(this.zipBuffer);
         this.entries = this.zip.getEntries();
         this.fastCheck = null;
+        this.secondaryChecks = [];
+        this._passwordErrorResult = null;
+        this._successResult = null;
+        this.isSyncDecryptor = true;
     }
 
     _assertSupportedMethod(entry) {
@@ -36,31 +67,68 @@ class ZipDecrypt extends ArchiveDecrypt {
         }
     }
 
-    _prepareFastCheck(entry) {
-        this.fastCheck = null;
+    _buildHeaderCheck(entry) {
         try {
             const header = entry.header;
-            if (!header.encrypted) return;
+            if (!header.encrypted) return null;
             const buffer = this.zipBuffer;
             const offset = header.offset;
-            if (offset < 0 || offset + 30 > buffer.length) return;
-            if (buffer.readUInt32LE(offset) !== LOCAL_HEADER_SIGNATURE) return;
+            if (offset < 0 || offset + 30 > buffer.length) return null;
+            if (buffer.readUInt32LE(offset) !== LOCAL_HEADER_SIGNATURE) return null;
             const fileNameLength = buffer.readUInt16LE(offset + 26);
             const extraLength = buffer.readUInt16LE(offset + 28);
             const dataOffset = offset + 30 + fileNameLength + extraLength;
-            if (dataOffset + 12 > buffer.length) return;
-            this.fastCheck = {
+            const compressedSize = header.compressedSize;
+            if (compressedSize < 12 || dataOffset + compressedSize > buffer.length) return null;
+            return {
                 headerBytes: buffer.slice(dataOffset, dataOffset + 12),
+                payloadOffset: dataOffset + 12,
+                payloadLength: compressedSize - 12,
+                uncompressedSize: header.size,
+                method: header.method,
+                crc: header.crc >>> 0,
                 verifyByte: (header.flags & 0x8) === 0x8 ? header.timeHighByte : (header.crc >>> 24)
             };
         } catch (_) {
-            this.fastCheck = null;
+            return null;
         }
     }
 
-    _fastCheckPassword(password) {
-        const check = this.fastCheck;
-        if (!check || typeof password !== 'string') return true;
+    _prepareFastCheck(entry) {
+        this.fastCheck = null;
+        this.secondaryChecks = [];
+        this._passwordErrorResult = null;
+        this._successResult = null;
+
+        const check = this._buildHeaderCheck(entry);
+        if (!check) return;
+
+        this.fastCheck = check;
+        this._passwordErrorResult = { status: false, file: entry, message: 'password_error' };
+        this._successResult = { status: true, file: entry, message: 'success' };
+
+        if (this.options.multiFileValidate !== false) {
+            const others = this.entries.filter(other => (
+                !other.isDirectory
+                && other !== entry
+                && other.header.encrypted
+                && other.header.size > 0
+                && (other.header.method === STORED_METHOD || other.header.method === DEFLATED_METHOD)
+            ));
+            for (const other of others) {
+                if (this.secondaryChecks.length >= 2) break;
+                const secondary = this._buildHeaderCheck(other);
+                if (secondary) this.secondaryChecks.push(secondary);
+            }
+        }
+    }
+
+    /**
+     * Verify password against a precomputed ZipCrypto header.
+     * Returns key state on match, or null on mismatch/non-string password.
+     */
+    _checkHeaderPassword(check, password) {
+        if (!check || typeof password !== 'string') return null;
 
         const headerBytes = check.headerBytes;
         let k0 = 0x12345678;
@@ -100,15 +168,70 @@ class ZipDecrypt extends ArchiveDecrypt {
             k1 = (Math.imul((k1 + (k0 & 0xff)) >>> 0, 134775813) + 1) >>> 0;
             k2 = (CRC_TABLE[(k2 ^ (k1 >>> 24)) & 0xff] ^ (k2 >>> 8)) >>> 0;
             if (i === 11) {
-                return decoded === check.verifyByte;
+                return decoded === check.verifyByte ? { k0, k1, k2 } : null;
             }
         }
-        return false;
+        return null;
+    }
+
+    _fastCheckPassword(password) {
+        if (!this.fastCheck) return true;
+        if (typeof password !== 'string') return true;
+        return this._checkHeaderPassword(this.fastCheck, password) !== null;
+    }
+
+    /**
+     * Full verification continuing from the key state after the 12-byte header:
+     * decrypt payload, inflate (if needed), and compare CRC32.
+     */
+    _fullVerify(state) {
+        const check = this.fastCheck;
+        try {
+            const payload = this.zipBuffer.slice(check.payloadOffset, check.payloadOffset + check.payloadLength);
+            const plain = Buffer.allocUnsafe(check.payloadLength);
+            let k0 = state.k0;
+            let k1 = state.k1;
+            let k2 = state.k2;
+
+            for (let i = 0; i < payload.length; i++) {
+                const temp = (k2 | 2) >>> 0;
+                const keyByte = (Math.imul(temp, temp ^ 1) >>> 8) & 0xff;
+                const decoded = payload[i] ^ keyByte;
+                plain[i] = decoded;
+                k0 = (CRC_TABLE[(k0 ^ decoded) & 0xff] ^ (k0 >>> 8)) >>> 0;
+                k1 = (Math.imul((k1 + (k0 & 0xff)) >>> 0, 134775813) + 1) >>> 0;
+                k2 = (CRC_TABLE[(k2 ^ (k1 >>> 24)) & 0xff] ^ (k2 >>> 8)) >>> 0;
+            }
+
+            let data;
+            if (check.method === STORED_METHOD) {
+                if (plain.length !== check.uncompressedSize) {
+                    return this._passwordErrorResult;
+                }
+                data = plain;
+            } else if (check.method === DEFLATED_METHOD) {
+                data = zlib.inflateRawSync(plain, {
+                    maxOutputLength: Math.max(1, check.uncompressedSize)
+                });
+            } else {
+                return this._passwordErrorResult;
+            }
+
+            if (computeCrc32(data) !== check.crc) {
+                return this._passwordErrorResult;
+            }
+            return this._successResult;
+        } catch (_) {
+            return this._passwordErrorResult;
+        }
     }
 
     initializeTargetFile() {
         this.targetFile = null;
         this.fastCheck = null;
+        this.secondaryChecks = [];
+        this._passwordErrorResult = null;
+        this._successResult = null;
         const fileEntries = this.entries.filter(entry => !entry.isDirectory);
 
         if (this.options.targetFileName) {
@@ -165,13 +288,19 @@ class ZipDecrypt extends ArchiveDecrypt {
     }
 
     decryptFile(file, password) {
-        // Fast ZipCrypto header check avoids throwing and full decompression for wrong passwords
-        if (this.fastCheck && !this._fastCheckPassword(password)) {
-            return {
-                status: false,
-                file,
-                message: 'password_error'
-            };
+        // Fast path: ZipCrypto header check (plus optional secondary file header check)
+        // and full decryption/inflate/CRC verification without throwing exceptions.
+        if (this.fastCheck && file === this.targetFile && typeof password === 'string') {
+            const state = this._checkHeaderPassword(this.fastCheck, password);
+            if (!state) {
+                return this._passwordErrorResult;
+            }
+            for (const secondary of this.secondaryChecks) {
+                if (!this._checkHeaderPassword(secondary, password)) {
+                    return this._passwordErrorResult;
+                }
+            }
+            return this._fullVerify(state);
         }
 
         try {

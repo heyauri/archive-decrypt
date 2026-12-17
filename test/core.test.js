@@ -6,8 +6,84 @@ const path = require('path');
 
 const ArchiveDecrypt = require('../src/ArchiveDecrypt');
 const ArchiveDecryptWrapper = require('../index');
+const ZipDecrypt = require('../src/zip');
+const zipCrypto = require('adm-zip/methods/zipcrypto');
 const utils = require('../src/utils');
 const commonPasswords = require('../src/commonPasswords');
+
+const TEST_CRC_TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+        c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    TEST_CRC_TABLE[n] = c >>> 0;
+}
+
+function testCrc32(buffer) {
+    let crc = 0xffffffff;
+    for (let i = 0; i < buffer.length; i++) {
+        crc = TEST_CRC_TABLE[(crc ^ buffer[i]) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+}
+
+// Build a minimal multi-file ZipCrypto-encrypted ZIP archive for tests
+function createEncryptedZip(files, password) {
+    const localParts = [];
+    const centralParts = [];
+    const entries = [];
+    let offset = 0;
+
+    for (const file of files) {
+        const data = Buffer.from(file.data);
+        const nameBuf = Buffer.from(file.name, 'utf8');
+        const crc = testCrc32(data);
+        const encrypted = zipCrypto.encrypt(data, { crc }, password);
+
+        const local = Buffer.alloc(30 + nameBuf.length);
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt16LE(20, 4);
+        local.writeUInt16LE(0x1, 6);
+        local.writeUInt16LE(0, 8);
+        local.writeUInt32LE(crc, 14);
+        local.writeUInt32LE(encrypted.length, 18);
+        local.writeUInt32LE(data.length, 22);
+        local.writeUInt16LE(nameBuf.length, 26);
+        nameBuf.copy(local, 30);
+
+        entries.push({ nameBuf, crc, encryptedLength: encrypted.length, dataLength: data.length, offset });
+        localParts.push(local, encrypted);
+        offset += local.length + encrypted.length;
+    }
+
+    const centralOffset = offset;
+    for (const entry of entries) {
+        const central = Buffer.alloc(46 + entry.nameBuf.length);
+        central.writeUInt32LE(0x02014b50, 0);
+        central.writeUInt16LE(20, 4);
+        central.writeUInt16LE(20, 6);
+        central.writeUInt16LE(0x1, 8);
+        central.writeUInt16LE(0, 10);
+        central.writeUInt32LE(entry.crc, 16);
+        central.writeUInt32LE(entry.encryptedLength, 20);
+        central.writeUInt32LE(entry.dataLength, 24);
+        central.writeUInt16LE(entry.nameBuf.length, 28);
+        central.writeUInt32LE(entry.offset, 42);
+        entry.nameBuf.copy(central, 46);
+        centralParts.push(central);
+        offset += central.length;
+    }
+
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(offset - centralOffset, 12);
+    eocd.writeUInt32LE(centralOffset, 16);
+
+    return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
 
 const tempDirs = [];
 
@@ -394,4 +470,157 @@ test('parallel worker abort saves progress and resumes', { skip: !fs.existsSync(
     });
     assert.equal(result2, '1234');
     assert.equal(fs.readdirSync(temp.progressDir).length, 0);
+});
+
+test('parallel worker RAR dictionary attack', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test.rar')) }, async () => {
+    const temp = makeTemp();
+    const wrapper = new ArchiveDecryptWrapper(path.join(__dirname, '..', 'files', 'test.rar'), {
+        silent: true,
+        progressDir: temp.progressDir
+    });
+    const result = await wrapper.dictionaryAttack({
+        dictionary: ['0000', '2345'],
+        includeCommonPasswords: false,
+        workers: 2,
+        saveProgress: false,
+        loadProgress: false
+    });
+    assert.equal(result, '2345');
+});
+
+test('ZIP false positive header match is rejected by full verification', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test3.zip')) }, () => {
+    const temp = makeTemp();
+    const decryptor = new ZipDecrypt(path.join(__dirname, '..', 'files', 'test3.zip'), {
+        silent: true,
+        progressDir: temp.progressDir
+    });
+    decryptor.initializeTargetFile();
+
+    let candidate = null;
+    for (let i = 0; i < 5000; i++) {
+        const password = `fp-${i}`;
+        if (decryptor._checkHeaderPassword(decryptor.fastCheck, password)) {
+            candidate = password;
+            break;
+        }
+    }
+    assert.ok(candidate, 'expected to find a wrong password passing the header check');
+    const result = decryptor.decryptFile(decryptor.targetFile, candidate);
+    assert.equal(result.status, false);
+    assert.equal(result.message, 'password_error');
+});
+
+test('multi-file ZIP header cross-check and full verify', async () => {
+    const temp = makeTemp();
+    const zipPath = path.join(temp.dir, 'multi.zip');
+    const zipBuffer = createEncryptedZip([
+        { name: 'a.txt', data: Buffer.from('hello world 123456') },
+        { name: 'b.txt', data: Buffer.from('second file content here') }
+    ], 'secret');
+    fs.writeFileSync(zipPath, zipBuffer);
+
+    const decryptor = new ZipDecrypt(zipPath, { silent: true, progressDir: temp.progressDir });
+    decryptor.initializeTargetFile();
+    assert.ok(decryptor.fastCheck);
+    assert.ok(decryptor.secondaryChecks.length >= 1);
+
+    let falsePositive = null;
+    for (let i = 0; i < 5000; i++) {
+        const password = `cand-${i}`;
+        if (decryptor._checkHeaderPassword(decryptor.fastCheck, password)) {
+            falsePositive = password;
+            break;
+        }
+    }
+    assert.ok(falsePositive, 'expected a primary header false positive');
+    assert.equal(decryptor.decryptFile(decryptor.targetFile, falsePositive).status, false);
+
+    const wrapper = new ArchiveDecryptWrapper(zipPath, { silent: true, progressDir: temp.progressDir });
+    const result = await wrapper.dictionaryAttack({
+        dictionary: ['wrong', 'secret'],
+        includeCommonPasswords: false,
+        saveProgress: false,
+        loadProgress: false
+    });
+    assert.equal(result, 'secret');
+});
+
+test('concurrent attacks on the same instance are rejected', async () => {
+    const temp = makeTemp();
+    const controller = new AbortController();
+    const decryptor = new FakeDecrypt(temp.archivePath, {}, { progressDir: temp.progressDir });
+    const first = decryptor.dictionaryAttack({
+        dictionary: ['a', 'b', 'c'],
+        includeCommonPasswords: false,
+        delay: 50,
+        saveProgress: false,
+        loadProgress: false,
+        signal: controller.signal
+    });
+    await assert.rejects(
+        () => decryptor.dictionaryAttack({ dictionary: ['x'], includeCommonPasswords: false, saveProgress: false, loadProgress: false }),
+        /already running/
+    );
+    controller.abort();
+    assert.equal(await first, null);
+
+    const fixture = path.join(__dirname, '..', 'files', 'test3.zip');
+    if (fs.existsSync(fixture)) {
+        const wrapper = new ArchiveDecryptWrapper(fixture, { silent: true, progressDir: temp.progressDir });
+        const wrapperController = new AbortController();
+        const wrapperFirst = wrapper.dictionaryAttack({
+            dictionary: ['a', '1234'],
+            includeCommonPasswords: false,
+            delay: 50,
+            saveProgress: false,
+            loadProgress: false,
+            signal: wrapperController.signal
+        });
+        await assert.rejects(
+            () => wrapper.dictionaryAttack({ dictionary: ['x'], includeCommonPasswords: false, saveProgress: false, loadProgress: false }),
+            /already running/
+        );
+        wrapperController.abort();
+        assert.equal(await wrapperFirst, null);
+    }
+});
+
+test('AbortSignal interrupts delay sleep promptly', async () => {
+    const temp = makeTemp();
+    const controller = new AbortController();
+    const decryptor = new FakeDecrypt(temp.archivePath, {}, { progressDir: temp.progressDir });
+    const start = Date.now();
+    const result = await decryptor.dictionaryAttack({
+        dictionary: ['a', 'b', 'c'],
+        includeCommonPasswords: false,
+        delay: 5000,
+        saveProgress: false,
+        loadProgress: false,
+        signal: controller.signal,
+        onAttempt: (password, attempts) => {
+            if (attempts === 1) setTimeout(() => controller.abort(), 20);
+        }
+    });
+    const elapsed = Date.now() - start;
+    assert.equal(result, null);
+    assert.ok(elapsed < 1000, `expected prompt abort, took ${elapsed}ms`);
+});
+
+test('onProgress is invoked as a throttled progress callback', async () => {
+    const temp = makeTemp();
+    const decryptor = new FakeDecrypt(temp.archivePath, {}, { progressDir: temp.progressDir });
+    let attemptCalls = 0;
+    let progressCalls = 0;
+    const result = await decryptor.dictionaryAttack({
+        dictionary: ['a', 'b', 'c'],
+        includeCommonPasswords: false,
+        delay: 60,
+        saveProgress: false,
+        loadProgress: false,
+        onAttempt: () => { attemptCalls++; },
+        onProgress: () => { progressCalls++; }
+    });
+    assert.equal(result, null);
+    assert.equal(attemptCalls, 3);
+    assert.ok(progressCalls >= 1);
 });

@@ -8,6 +8,7 @@ class ArchiveDecryptWrapper {
         this.globalOptions = options || {};
         this.decryptor = null;
         this._activeRunner = null;
+        this._runningAttack = false;
 
         const ext = path.extname(archivePath).toLowerCase();
         if (ext !== '.zip' && ext !== '.rar') {
@@ -29,6 +30,17 @@ class ArchiveDecryptWrapper {
         return this.decryptor;
     }
 
+    _acquireRun() {
+        if (this._runningAttack) {
+            throw new Error('An attack is already running on this instance');
+        }
+        this._runningAttack = true;
+    }
+
+    _releaseRun() {
+        this._runningAttack = false;
+    }
+
     async _runParallel(mode, options) {
         const ParallelRunner = require('./src/parallel');
         const runner = new ParallelRunner(this.archivePath, this.globalOptions);
@@ -42,26 +54,41 @@ class ArchiveDecryptWrapper {
 
     // Dictionary attack
     async dictionaryAttack(options = {}) {
-        if ((options.workers || 1) > 1) {
-            return this._runParallel('dictionary', options);
+        this._acquireRun();
+        try {
+            if ((options.workers || 1) > 1) {
+                return await this._runParallel('dictionary', options);
+            }
+            return await this._getDecryptor().dictionaryAttack(options);
+        } finally {
+            this._releaseRun();
         }
-        return this._getDecryptor().dictionaryAttack(options);
     }
 
     // Brute force attack
     async bruteForceAttack(options = {}) {
-        if ((options.workers || 1) > 1) {
-            return this._runParallel('bruteForce', options);
+        this._acquireRun();
+        try {
+            if ((options.workers || 1) > 1) {
+                return await this._runParallel('bruteForce', options);
+            }
+            return await this._getDecryptor().bruteForceAttack(options);
+        } finally {
+            this._releaseRun();
         }
-        return this._getDecryptor().bruteForceAttack(options);
     }
 
     // Hybrid attack (dictionary + brute force)
     async hybridAttack(options = {}) {
-        if ((options.workers || 1) > 1) {
-            return this._runParallel('hybrid', options);
+        this._acquireRun();
+        try {
+            if ((options.workers || 1) > 1) {
+                return await this._runParallel('hybrid', options);
+            }
+            return await this._getDecryptor().hybridAttack(options);
+        } finally {
+            this._releaseRun();
         }
-        return this._getDecryptor().hybridAttack(options);
     }
 
     // Save current attack progress (used by CLI signal handlers)

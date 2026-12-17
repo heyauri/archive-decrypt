@@ -144,7 +144,7 @@ function generateCommonWords() {
  * @returns {Set<string>} All common passwords
  */
 const commonPasswordsCache = new Map();
-const MAX_COMMON_PASSWORDS_CACHE = 5;
+const MAX_COMMON_PASSWORDS_CACHE = 3;
 
 function buildCommonPasswords(resolved) {
     const {
@@ -192,7 +192,7 @@ function buildCommonPasswords(resolved) {
     return passwords;
 }
 
-function generateCommonPasswords(options = {}) {
+function getCommonPasswordsArray(options = {}) {
     const {
         sequential = true,
         sequentialOptions = {},
@@ -235,12 +235,17 @@ function generateCommonPasswords(options = {}) {
         commonPasswordsCache.set(cacheKey, cached);
     }
 
+    return cached;
+}
+
+function generateCommonPasswords(options = {}) {
     // Return a fresh Set so callers can safely mutate their own copy
-    return new Set(cached);
+    return new Set(getCommonPasswordsArray(options));
 }
 
 module.exports = {
     generateCommonPasswords,
+    getCommonPasswordsArray,
     generateSequentialNumbers,
     generateRepeatedDigits,
     generateBirthdays,
