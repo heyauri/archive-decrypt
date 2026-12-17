@@ -3,9 +3,12 @@ const path = require('path');
 const { Worker } = require('worker_threads');
 const ArchiveDecrypt = require('./ArchiveDecrypt');
 const utils = require('./utils');
+const { buildSharedSkipSet } = require('./skipSet');
 
 const WORKER_SCRIPT = path.join(__dirname, 'worker.js');
 const ATTEMPT_EMIT_INTERVAL_MS = 200;
+// Each shared counter occupies its own 64-byte cache line to avoid false sharing
+const COUNTER_STRIDE = 8;
 
 class ParallelRunner {
     constructor(archivePath, globalOptions = {}) {
@@ -25,6 +28,7 @@ class ParallelRunner {
         this._countsBuffer = null;
         this._counts = null;
         this._sharedArchive = null;
+        this._sharedSkipSet = null;
         this._targetLogged = false;
         this._requestCounter = 0;
     }
@@ -84,7 +88,7 @@ class ParallelRunner {
         if (this._poolWorkers.length > 0) return;
 
         const workerCount = this.workerCount;
-        this._countsBuffer = new SharedArrayBuffer(workerCount * 2 * 8);
+        this._countsBuffer = new SharedArrayBuffer(workerCount * 2 * COUNTER_STRIDE * 8);
         this._counts = new Float64Array(this._countsBuffer);
         const archiveBuffer = this._readSharedArchive();
         const workerGlobalOptions = {
@@ -99,7 +103,8 @@ class ParallelRunner {
                     archivePath: this.archivePath,
                     globalOptions: workerGlobalOptions,
                     countsBuffer: this._countsBuffer,
-                    workerCount
+                    workerCount,
+                    skipSet: this._sharedSkipSet
                 }
             });
             const entry = { worker, handler: null };
@@ -125,6 +130,7 @@ class ParallelRunner {
         this._counts = null;
         this._countsBuffer = null;
         this._sharedArchive = null;
+        this._sharedSkipSet = null;
         for (const entry of entries) {
             entry.handler = null;
         }
@@ -154,7 +160,7 @@ class ParallelRunner {
 
         this._ensurePool();
         for (let i = 0; i < workerCount; i++) {
-            this._counts[phaseOffset + i] = startAttemptsArray[i];
+            this._counts[(phaseOffset + i) * COUNTER_STRIDE] = startAttemptsArray[i];
         }
 
         const requestId = ++this._requestCounter;
@@ -219,10 +225,11 @@ class ParallelRunner {
                         slice.push(dictionaryList[index]);
                     }
                 }
+                delete baseWorkerOptions.dictionary;
                 workerOptions = {
                     ...baseWorkerOptions,
-                    dictionary: slice,
-                    includeCommonPasswords: false,
+                    _preparedList: slice,
+                    _skipDictionaryInfo: true,
                     _shard: {
                         index: 0,
                         count: 1,
@@ -262,15 +269,16 @@ class ParallelRunner {
                     if (progressCallback && now - lastEmitTime >= ATTEMPT_EMIT_INTERVAL_MS) {
                         lastEmitTime = now;
                         const phaseAttempts = this._sum(startAttemptsArray);
+                        const displayAttempts = phaseAttempts + 1;
                         const elapsed = (now - phaseStartTime) / 1000;
                         const sessionAttempts = Math.max(0, phaseAttempts - phaseStartAttempts);
                         const speed = elapsed > 0 ? (sessionAttempts / elapsed).toFixed(1) : 0;
-                        const remaining = progressTotal - phaseAttempts;
+                        const remaining = progressTotal - displayAttempts;
                         let eta = null;
                         if (Number.isFinite(progressTotal) && remaining > 0 && Number(speed) > 0) {
                             eta = utils.formatETA(Math.ceil(remaining / Number(speed)));
                         }
-                        progressCallback(msg.password || '', phaseAttempts, {
+                        progressCallback(msg.password || '', displayAttempts, {
                             speed,
                             eta,
                             total: progressTotal
@@ -285,7 +293,7 @@ class ParallelRunner {
                     workerSettled[i] = true;
                     // Sync final counts from shared memory so other workers' attempts are not undercounted
                     for (let w = 0; w < workerCount; w++) {
-                        const shared = this._counts[phaseOffset + w];
+                        const shared = this._counts[(phaseOffset + w) * COUNTER_STRIDE];
                         if (Number.isFinite(shared) && shared >= startAttemptsArray[w]) {
                             startAttemptsArray[w] = shared;
                         }
@@ -348,6 +356,9 @@ class ParallelRunner {
             coordinator._getBruteForceTotal();
         }
         this._dictionaryPasswords = dictionaryPasswords;
+        this._sharedSkipSet = (mode === 'hybrid' && opts.skipDictionaryDuplicates && dictionaryPasswords)
+            ? buildSharedSkipSet(dictionaryPasswords)
+            : null;
         this._targetLogged = false;
 
         const workerAttempts = {

@@ -13,6 +13,8 @@ const RarDecrypt = require('../src/rar');
 const zipCrypto = require('adm-zip/methods/zipcrypto');
 const utils = require('../src/utils');
 const commonPasswords = require('../src/commonPasswords');
+const ProgressManager = require('../src/progress');
+const { buildSharedSkipSet, createSkipLookup } = require('../src/skipSet');
 
 const TEST_CRC_TABLE = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
@@ -215,6 +217,12 @@ function makeTemp() {
     fs.writeFileSync(archivePath, 'dummy-archive');
     const progressDir = path.join(dir, 'progress');
     return { dir, archivePath, progressDir };
+}
+
+function fixturePath(name) {
+    const local = path.join(__dirname, '..', 'files', name);
+    if (fs.existsSync(local)) return local;
+    return path.join(__dirname, 'fixtures', name);
 }
 
 after(() => {
@@ -468,9 +476,9 @@ test('common passwords cache, partial nested options and sequential numbers', ()
     assert.ok(seq.has('1234567891'));
 });
 
-test('ZIP fast ZipCrypto check integration', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test3.zip')) }, async () => {
+test('ZIP fast ZipCrypto check integration', { skip: !fs.existsSync(fixturePath('test3.zip')) }, async () => {
     const temp = makeTemp();
-    const wrapper = new ArchiveDecryptWrapper(path.join(__dirname, '..', 'files', 'test3.zip'), {
+    const wrapper = new ArchiveDecryptWrapper(fixturePath('test3.zip'), {
         silent: true,
         progressDir: temp.progressDir
     });
@@ -484,9 +492,9 @@ test('ZIP fast ZipCrypto check integration', { skip: !fs.existsSync(path.join(__
     assert.equal(result, '1234');
 });
 
-test('ZIP AES real fixture entry (AE-2) verification', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test3.zip')) }, async () => {
+test('ZIP AES real fixture entry (AE-2) verification', { skip: !fs.existsSync(fixturePath('test3.zip')) }, async () => {
     const temp = makeTemp();
-    const wrapper = new ArchiveDecryptWrapper(path.join(__dirname, '..', 'files', 'test3.zip'), {
+    const wrapper = new ArchiveDecryptWrapper(fixturePath('test3.zip'), {
         silent: true,
         progressDir: temp.progressDir
     });
@@ -500,9 +508,9 @@ test('ZIP AES real fixture entry (AE-2) verification', { skip: !fs.existsSync(pa
     assert.equal(result, '3456');
 });
 
-test('RAR integration', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test.rar')) }, async () => {
+test('RAR integration', { skip: !fs.existsSync(fixturePath('test.rar')) }, async () => {
     const temp = makeTemp();
-    const wrapper = new ArchiveDecryptWrapper(path.join(__dirname, '..', 'files', 'test.rar'), {
+    const wrapper = new ArchiveDecryptWrapper(fixturePath('test.rar'), {
         silent: true,
         progressDir: temp.progressDir
     });
@@ -515,9 +523,9 @@ test('RAR integration', { skip: !fs.existsSync(path.join(__dirname, '..', 'files
     assert.equal(result, '2345');
 });
 
-test('parallel worker dictionary attack', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test3.zip')) }, async () => {
+test('parallel worker dictionary attack', { skip: !fs.existsSync(fixturePath('test3.zip')) }, async () => {
     const temp = makeTemp();
-    const wrapper = new ArchiveDecryptWrapper(path.join(__dirname, '..', 'files', 'test3.zip'), {
+    const wrapper = new ArchiveDecryptWrapper(fixturePath('test3.zip'), {
         silent: true,
         progressDir: temp.progressDir
     });
@@ -537,9 +545,9 @@ test('parallel worker dictionary attack', { skip: !fs.existsSync(path.join(__dir
     assert.ok(successAttempts >= 1);
 });
 
-test('parallel worker brute-force attack', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test3.zip')) }, async () => {
+test('parallel worker brute-force attack', { skip: !fs.existsSync(fixturePath('test3.zip')) }, async () => {
     const temp = makeTemp();
-    const wrapper = new ArchiveDecryptWrapper(path.join(__dirname, '..', 'files', 'test3.zip'), {
+    const wrapper = new ArchiveDecryptWrapper(fixturePath('test3.zip'), {
         silent: true,
         progressDir: temp.progressDir
     });
@@ -555,9 +563,9 @@ test('parallel worker brute-force attack', { skip: !fs.existsSync(path.join(__di
     assert.equal(result, '1234');
 });
 
-test('parallel worker hybrid attack', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test3.zip')) }, async () => {
+test('parallel worker hybrid attack', { skip: !fs.existsSync(fixturePath('test3.zip')) }, async () => {
     const temp = makeTemp();
-    const wrapper = new ArchiveDecryptWrapper(path.join(__dirname, '..', 'files', 'test3.zip'), {
+    const wrapper = new ArchiveDecryptWrapper(fixturePath('test3.zip'), {
         silent: true,
         progressDir: temp.progressDir
     });
@@ -575,9 +583,9 @@ test('parallel worker hybrid attack', { skip: !fs.existsSync(path.join(__dirname
     assert.equal(result, '1234');
 });
 
-test('parallel worker abort saves progress and resumes', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test3.zip')) }, async () => {
+test('parallel worker abort saves progress and resumes', { skip: !fs.existsSync(fixturePath('test3.zip')) }, async () => {
     const temp = makeTemp();
-    const fixture = path.join(__dirname, '..', 'files', 'test3.zip');
+    const fixture = fixturePath('test3.zip');
     const controller = new AbortController();
     let abortInfo = null;
 
@@ -615,9 +623,9 @@ test('parallel worker abort saves progress and resumes', { skip: !fs.existsSync(
     assert.equal(fs.readdirSync(temp.progressDir).length, 0);
 });
 
-test('parallel worker ZIP AES dictionary attack', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test3.zip')) }, async () => {
+test('parallel worker ZIP AES dictionary attack', { skip: !fs.existsSync(fixturePath('test3.zip')) }, async () => {
     const temp = makeTemp();
-    const wrapper = new ArchiveDecryptWrapper(path.join(__dirname, '..', 'files', 'test3.zip'), {
+    const wrapper = new ArchiveDecryptWrapper(fixturePath('test3.zip'), {
         silent: true,
         progressDir: temp.progressDir
     });
@@ -632,9 +640,9 @@ test('parallel worker ZIP AES dictionary attack', { skip: !fs.existsSync(path.jo
     assert.equal(result, '3456');
 });
 
-test('parallel worker RAR dictionary attack', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test.rar')) }, async () => {
+test('parallel worker RAR dictionary attack', { skip: !fs.existsSync(fixturePath('test.rar')) }, async () => {
     const temp = makeTemp();
-    const wrapper = new ArchiveDecryptWrapper(path.join(__dirname, '..', 'files', 'test.rar'), {
+    const wrapper = new ArchiveDecryptWrapper(fixturePath('test.rar'), {
         silent: true,
         progressDir: temp.progressDir
     });
@@ -648,9 +656,9 @@ test('parallel worker RAR dictionary attack', { skip: !fs.existsSync(path.join(_
     assert.equal(result, '2345');
 });
 
-test('ZIP false positive header match is rejected by full verification', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test3.zip')) }, () => {
+test('ZIP false positive header match is rejected by full verification', { skip: !fs.existsSync(fixturePath('test3.zip')) }, () => {
     const temp = makeTemp();
-    const decryptor = new ZipDecrypt(path.join(__dirname, '..', 'files', 'test3.zip'), {
+    const decryptor = new ZipDecrypt(fixturePath('test3.zip'), {
         silent: true,
         progressDir: temp.progressDir
     });
@@ -725,7 +733,7 @@ test('concurrent attacks on the same instance are rejected', async () => {
     controller.abort();
     assert.equal(await first, null);
 
-    const fixture = path.join(__dirname, '..', 'files', 'test3.zip');
+    const fixture = fixturePath('test3.zip');
     if (fs.existsSync(fixture)) {
         const wrapper = new ArchiveDecryptWrapper(fixture, { silent: true, progressDir: temp.progressDir });
         const wrapperController = new AbortController();
@@ -823,6 +831,133 @@ test('ZIP AES AE-1 (128-bit, stored) decryption and verification', async () => {
     assert.equal(decryptor.fastCheck.kind, 'aes');
     assert.equal(decryptor.decryptFile(decryptor.targetFile, 'wrong').status, false);
     assert.equal(decryptor.decryptFile(decryptor.targetFile, 'legacy-pass').status, true);
+});
+
+test('shared skip set exact lookup', () => {
+    const shared = buildSharedSkipSet(['a', '1234', '密码', 'ab']);
+    const lookup = createSkipLookup(shared);
+    assert.equal(lookup('a'), true);
+    assert.equal(lookup('1234'), true);
+    assert.equal(lookup('密码'), true);
+    assert.equal(lookup('ab'), true);
+    assert.equal(lookup('abc'), false);
+    assert.equal(lookup('12'), false);
+    assert.equal(lookup('密码x'), false);
+    assert.equal(lookup(''), false);
+    assert.equal(createSkipLookup(null), null);
+});
+
+test('ZIP AES AE-2 192-bit with Unicode password', async () => {
+    const temp = makeTemp();
+    const zipPath = path.join(temp.dir, 'aes-192.zip');
+    const password = '密码🔑abc';
+    fs.writeFileSync(zipPath, createAesEncryptedZip(
+        [{ name: 'unicode.txt', data: Buffer.from('unicode aes content '.repeat(20)) }],
+        password,
+        { strength: 2, version: 2, method: 8 }
+    ));
+
+    const decryptor = new ZipDecrypt(zipPath, { silent: true, progressDir: temp.progressDir });
+    decryptor.initializeTargetFile();
+    assert.equal(decryptor.fastCheck.kind, 'aes');
+    assert.equal(decryptor.decryptFile(decryptor.targetFile, 'wrong').status, false);
+    assert.equal(decryptor.decryptFile(decryptor.targetFile, password).status, true);
+});
+
+test('ZIP auto target prefers ZipCrypto over AES in mixed archives', { skip: !fs.existsSync(fixturePath('test3.zip')) }, () => {
+    const temp = makeTemp();
+    const decryptor = new ZipDecrypt(fixturePath('test3.zip'), {
+        silent: true,
+        progressDir: temp.progressDir
+    });
+    decryptor.initializeTargetFile();
+    assert.equal(decryptor.targetFile.entryName, 'test.txt');
+    assert.equal(decryptor.fastCheck.kind, 'zipcrypto');
+});
+
+test('ProgressManager cleans stale temporary progress files', () => {
+    const temp = makeTemp();
+    const manager = new ProgressManager(temp.archivePath, temp.progressDir, { warn() {} });
+    fs.mkdirSync(temp.progressDir, { recursive: true });
+    const staleFile = `${manager.progressFile}.tmp-123-stale`;
+    const freshFile = `${manager.progressFile}.tmp-456-fresh`;
+    fs.writeFileSync(staleFile, 'stale');
+    fs.writeFileSync(freshFile, 'fresh');
+    const oldTime = new Date(Date.now() - 120000);
+    fs.utimesSync(staleFile, oldTime, oldTime);
+
+    new ProgressManager(temp.archivePath, temp.progressDir, { warn() {} });
+    assert.equal(fs.existsSync(staleFile), false);
+    assert.equal(fs.existsSync(freshFile), true);
+});
+
+test('header-encrypted RAR reports fatal error when target file is missing', async () => {
+    const temp = makeTemp();
+    const rarPath = path.join(temp.dir, 'header-encrypted-target.rar');
+    fs.writeFileSync(rarPath, 'dummy-rar');
+
+    const extractor = {
+        _password: '',
+        getFileList() {
+            if (this._password !== 'secret') {
+                const error = new Error('Wrong password is specified');
+                error.reason = this._password ? 'ERAR_BAD_PASSWORD' : 'ERAR_MISSING_PASSWORD';
+                throw error;
+            }
+            function* headers() {
+                yield {
+                    name: 'secret.txt',
+                    flags: { encrypted: true, solid: false, directory: false },
+                    packSize: 10,
+                    unpSize: 20
+                };
+            }
+            return {
+                arcHeader: { flags: { headerEncrypted: true } },
+                fileHeaders: headers()
+            };
+        },
+        extract() {
+            throw new Error('extract pre-check unavailable');
+        }
+    };
+
+    const decryptor = new RarDecrypt(rarPath, { silent: true, progressDir: temp.progressDir });
+    decryptor.rarExtractor = extractor;
+    await decryptor.initializeTargetFile();
+    assert.equal(decryptor.headerEncrypted, true);
+
+    let failureInfo = null;
+    const result = await decryptor.dictionaryAttack({
+        dictionary: ['secret'],
+        includeCommonPasswords: false,
+        targetFileName: 'missing.txt',
+        saveProgress: false,
+        loadProgress: false,
+        onFailure: (info) => { failureInfo = info; }
+    });
+    assert.equal(result, null);
+    assert.ok(failureInfo);
+    assert.equal(failureInfo.attempts, 0);
+});
+
+test('parallel worker hybrid attack with skip lookup', async () => {
+    const temp = makeTemp();
+    const zipPath = path.join(temp.dir, 'hybrid-skip.zip');
+    fs.writeFileSync(zipPath, createEncryptedZip([{ name: 'p.txt', data: Buffer.from('password 5') }], '5'));
+
+    const wrapper = new ArchiveDecryptWrapper(zipPath, { silent: true, progressDir: temp.progressDir });
+    const result = await wrapper.hybridAttack({
+        dictionary: ['0'],
+        includeCommonPasswords: false,
+        charset: 'numbers',
+        minLength: 1,
+        maxLength: 1,
+        workers: 2,
+        saveProgress: false,
+        loadProgress: false
+    });
+    assert.equal(result, '5');
 });
 
 test('header-encrypted RAR verifies passwords via encrypted headers', async () => {

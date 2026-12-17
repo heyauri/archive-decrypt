@@ -2,9 +2,13 @@ const { parentPort, workerData } = require('worker_threads');
 const path = require('path');
 const ZipDecrypt = require('./zip');
 const RarDecrypt = require('./rar');
+const { createSkipLookup } = require('./skipSet');
 
-const { archivePath, globalOptions, countsBuffer, workerCount } = workerData;
+const { archivePath, globalOptions, countsBuffer, workerCount, skipSet } = workerData;
 const sharedCounts = new Float64Array(countsBuffer);
+const skipLookup = skipSet ? createSkipLookup(skipSet) : null;
+// Each counter occupies its own 64-byte cache line to avoid false sharing
+const COUNTER_STRIDE = 8;
 
 let decryptor = null;
 let decryptorInitError = null;
@@ -31,7 +35,7 @@ async function handleRun(msg) {
         return;
     }
 
-    const countIndex = phaseOffset + workerIndex;
+    const countIndex = (phaseOffset + workerIndex) * COUNTER_STRIDE;
     let finished = false;
     let lastPostTime = 0;
     let counter = 0;
@@ -107,6 +111,9 @@ async function handleRun(msg) {
         onSuccess,
         onFailure
     };
+    if (phase === 'bruteForce' && skipLookup) {
+        attackOptions._shouldSkipFn = skipLookup;
+    }
 
     try {
         if (phase === 'dictionary') {

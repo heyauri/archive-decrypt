@@ -347,7 +347,15 @@ class ArchiveDecrypt {
      * Create progress data object
      */
     _createProgressData(options) {
-        const { dictionary, signal, _shard, ...safeOptions } = options;
+        const {
+            dictionary,
+            signal,
+            _shard,
+            _preparedList,
+            _skipDictionaryInfo,
+            _shouldSkipFn,
+            ...safeOptions
+        } = options;
         const saveOptions = { ...safeOptions };
         saveOptions.charset = this._getCharsetPresetName(saveOptions.charset);
         // Handle Infinity for JSON serialization
@@ -451,14 +459,14 @@ class ArchiveDecrypt {
             if (result && typeof result.then === 'function') {
                 return result.catch(error => {
                     this.logger.error(error);
-                    if (!this.options.ignoreUnexpectedError) throw error;
+                    if (error.fatal || !this.options.ignoreUnexpectedError) throw error;
                     return undefined;
                 });
             }
             return result;
         } catch (error) {
             this.logger.error(error);
-            if (!this.options.ignoreUnexpectedError) throw error;
+            if (error.fatal || !this.options.ignoreUnexpectedError) throw error;
             return undefined;
         }
     }
@@ -468,7 +476,7 @@ class ArchiveDecrypt {
             return this.decryptFile(this.targetFile, password);
         } catch (error) {
             this.logger.error(error);
-            if (!this.options.ignoreUnexpectedError) throw error;
+            if (error.fatal || !this.options.ignoreUnexpectedError) throw error;
             return undefined;
         }
     }
@@ -495,15 +503,15 @@ class ArchiveDecrypt {
         return Date.now() - this.startTime;
     }
 
-    getSpeed(attempts) {
-        const elapsed = this.getElapsedTime() / 1000;
+    getSpeed(attempts, elapsedMs = null) {
+        const elapsed = (elapsedMs === null ? this.getElapsedTime() : elapsedMs) / 1000;
         return elapsed > 0 ? (attempts / elapsed).toFixed(1) : 0;
     }
 
-    getETA(attempts, total, offset = 0) {
+    getETA(attempts, total, offset = 0, elapsedMs = null) {
         if (!Number.isFinite(total) || total <= 0) return null;
         const actualAttempts = attempts - offset;
-        const elapsed = this.getElapsedTime() / 1000;
+        const elapsed = (elapsedMs === null ? this.getElapsedTime() : elapsedMs) / 1000;
         const speed = elapsed > 0 ? actualAttempts / elapsed : 0;
         const remaining = total - attempts;
         if (speed <= 0 || remaining <= 0) return null;
@@ -628,14 +636,23 @@ class ArchiveDecrypt {
         // Reusable info view for per-attempt callbacks
         let currentAttemptNumber = startAttempts + 1;
         let currentCompleted = startAttempts;
+        let infoAttemptStamp = -1;
+        let infoElapsedMs = 0;
         const self = this;
+        const getInfoElapsedMs = () => {
+            if (infoAttemptStamp !== currentAttemptNumber) {
+                infoAttemptStamp = currentAttemptNumber;
+                infoElapsedMs = self.getElapsedTime();
+            }
+            return infoElapsedMs;
+        };
         const attemptInfo = {
             total: actualTotal,
             get speed() {
-                return self.getSpeed(currentCompleted - startAttempts);
+                return self.getSpeed(currentCompleted - startAttempts, getInfoElapsedMs());
             },
             get eta() {
-                return self.getETA(currentAttemptNumber, actualTotal, startAttempts);
+                return self.getETA(currentAttemptNumber, actualTotal, startAttempts, getInfoElapsedMs());
             }
         };
 
@@ -708,9 +725,9 @@ class ArchiveDecrypt {
                     result = this.tryPasswordSync(password);
                 } else {
                     result = this.tryPassword(password);
-                    if (result && typeof result.then === 'function') {
-                        result = await result;
-                    }
+                }
+                if (result && typeof result.then === 'function') {
+                    result = await result;
                 }
 
                 if (result?.status === true) {
@@ -728,7 +745,7 @@ class ArchiveDecrypt {
                     return password;
                 }
 
-                if (result?.message === 'unexpected_error' && !this.options.ignoreUnexpectedError) {
+                if (result?.message === 'unexpected_error' && (result.fatal || !this.options.ignoreUnexpectedError)) {
                     throw new Error(`Unexpected error occurred while decrypting file with password ${password}: ${result.extra}`);
                 }
             } catch (error) {
@@ -778,7 +795,16 @@ class ArchiveDecrypt {
 
     async _runDictionaryAttack({ isLastPhase = true, passwordArray = null } = {}) {
         this.decryptPhase = 'dictionary';
-        const list = passwordArray || this._getDictionaryPasswords();
+        let list = passwordArray;
+        if (!list && this.options._preparedList) {
+            list = this.options._preparedList;
+            if (!this.options._skipDictionaryInfo) {
+                this._setDictionaryInfo(list, list.length);
+            }
+        }
+        if (!list) {
+            list = this._getDictionaryPasswords();
+        }
 
         const shard = this.options._shard;
         if (shard) {
@@ -822,6 +848,7 @@ class ArchiveDecrypt {
 
     async _runBruteForceAttack({ isLastPhase = true, shouldSkip = null } = {}) {
         this.decryptPhase = 'bruteForce';
+        const effectiveSkip = shouldSkip || this.options._shouldSkipFn || null;
         const { charset, minLength, maxLength, total } = this._getBruteForceTotal();
 
         const { maxAttempts = Infinity } = this.options;
@@ -845,7 +872,7 @@ class ArchiveDecrypt {
                 const firstIndex = startGlobal + localStart * count;
                 return utils.generatePasswords(charset, minLength, maxLength, remaining, firstIndex, count);
             };
-            return this._attack(this.options, passwordGenerator, workerTotal, { isLastPhase, shouldSkip });
+            return this._attack(this.options, passwordGenerator, workerTotal, { isLastPhase, shouldSkip: effectiveSkip });
         }
 
         const passwordGenerator = (startIndex = 0) => {
@@ -853,7 +880,7 @@ class ArchiveDecrypt {
             return utils.generatePasswords(charset, minLength, maxLength, remaining, startIndex, 1);
         };
 
-        return this._attack(this.options, passwordGenerator, total, { isLastPhase, shouldSkip });
+        return this._attack(this.options, passwordGenerator, total, { isLastPhase, shouldSkip: effectiveSkip });
     }
 
     async bruteForceAttack(options = {}) {

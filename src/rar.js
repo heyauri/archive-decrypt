@@ -25,8 +25,8 @@ class RarDecrypt extends ArchiveDecrypt {
         this.isSyncDecryptor = true;
     }
 
-    _listArchive() {
-        const list = this.rarExtractor.getFileList();
+    _listArchive(extractor = this.rarExtractor) {
+        const list = extractor.getFileList();
         return {
             arcHeader: list.arcHeader,
             headers: [...list.fileHeaders]
@@ -98,33 +98,110 @@ class RarDecrypt extends ArchiveDecrypt {
         this.logger.info(`Target encrypted file found: ${targetFile} (size: ${smallestCost})`);
     }
 
-    decryptFile(file, password) {
-        if (this.headerEncrypted) {
-            try {
-                // Reuse the extractor and set its password before listing encrypted headers
-                this.rarExtractor._password = password;
-                this._listArchive();
-                return {
-                    status: true,
-                    file: file ?? null,
-                    message: 'success'
-                };
-            } catch (error) {
-                if (error.reason === 'ERAR_BAD_PASSWORD' || error.reason === 'ERAR_MISSING_PASSWORD') {
+    _setExtractorPassword(password) {
+        if (this.rarExtractor && Object.prototype.hasOwnProperty.call(this.rarExtractor, '_password')) {
+            this.rarExtractor._password = password;
+            return this.rarExtractor;
+        }
+        // Fallback if a future node-unrar-js version stops exposing the writable _password field
+        return unrar.createExtractorFromData({ data: this.buffer, password });
+    }
+
+    /**
+     * Fast header password pre-check: opens the archive with the password and
+     * immediately closes it without reading file headers. If unrar cannot
+     * decide at open time, fall through to the authoritative full header list.
+     */
+    _quickHeaderCheck(extractor, password) {
+        try {
+            const result = extractor.extract({ files: [], password });
+            if (result && result.files) {
+                for (const _file of result.files) {
+                    // consume generator to ensure the archive is closed
+                }
+            }
+            return true;
+        } catch (error) {
+            if (error.reason === 'ERAR_BAD_PASSWORD' || error.reason === 'ERAR_MISSING_PASSWORD') {
+                return false;
+            }
+            return true;
+        }
+    }
+
+    _classifyHeaderError(error, file) {
+        if (error && error.fatal) throw error;
+        if (error.reason === 'ERAR_BAD_PASSWORD' || error.reason === 'ERAR_MISSING_PASSWORD') {
+            return {
+                status: false,
+                file,
+                message: 'password_error'
+            };
+        }
+        this.logger.error('Error during header decryption:', error.reason, error.message);
+        return {
+            status: false,
+            file,
+            message: 'unexpected_error',
+            extra: error.message
+        };
+    }
+
+    _verifyHeaderFull(extractor, file) {
+        try {
+            const archive = this._listArchive(extractor);
+            if (this.options.targetFileName) {
+                const exists = archive.headers.some(header => !header.flags.directory && header.name === this.options.targetFileName);
+                if (!exists) {
+                    const error = new Error(`Target file ${this.options.targetFileName} not found in archive`);
+                    error.fatal = true;
+                    throw error;
+                }
+            }
+            return {
+                status: true,
+                file: file ?? null,
+                message: 'success'
+            };
+        } catch (error) {
+            return this._classifyHeaderError(error, file);
+        }
+    }
+
+    _decryptHeaderPassword(file, password) {
+        let extractor;
+        try {
+            extractor = this._setExtractorPassword(password);
+        } catch (error) {
+            return this._classifyHeaderError(error, file);
+        }
+
+        if (extractor && typeof extractor.then === 'function') {
+            return extractor.then(resolvedExtractor => {
+                if (!this._quickHeaderCheck(resolvedExtractor, password)) {
                     return {
                         status: false,
                         file,
                         message: 'password_error'
                     };
                 }
-                this.logger.error('Error during header decryption:', error.reason, error.message);
-                return {
-                    status: false,
-                    file,
-                    message: 'unexpected_error',
-                    extra: error.message
-                };
-            }
+                return this._verifyHeaderFull(resolvedExtractor, file);
+            }).catch(error => this._classifyHeaderError(error, file));
+        }
+
+        if (!this._quickHeaderCheck(extractor, password)) {
+            return {
+                status: false,
+                file,
+                message: 'password_error'
+            };
+        }
+        return this._verifyHeaderFull(extractor, file);
+    }
+
+    decryptFile(file, password) {
+        if (this.headerEncrypted) {
+            return this._decryptHeaderPassword(file, password);
         }
 
         try {

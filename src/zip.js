@@ -246,6 +246,9 @@ class ZipDecrypt extends ArchiveDecrypt {
         this.fastCheck = check;
         this._passwordErrorResult = { status: false, file: entry, message: 'password_error' };
         this._successResult = { status: true, file: entry, message: 'success' };
+        if (check.kind === 'aes') {
+            this.logger.info('AES-encrypted ZIP detected: PBKDF2 verification is slow; use workers/--workers for parallel speedup');
+        }
 
         // Secondary cross-checks are cheap only for ZipCrypto entries
         if (check.kind === 'zipcrypto' && this.options.multiFileValidate !== false) {

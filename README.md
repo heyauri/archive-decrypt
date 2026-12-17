@@ -258,14 +258,14 @@ All attack methods support these options:
 - `saveProgress`: Enable progress saving for resume (default: false for API, enabled by default in CLI; disable with `--no-save-progress`)
 - `loadProgress`: Load and resume from saved progress (default: false for API, enabled by default in CLI; disable with `--no-load-progress`)
 - `progressInterval`: Progress save interval in milliseconds (default: 60000)
-- `workers`: Number of parallel worker threads (default: 1, CLI: `--workers <number>`). Workers reuse a pool across hybrid phases, share the archive buffer and receive dictionary shards. In worker mode `onAttempt` is throttled (about every 200ms); provide `onProgress` for an explicit throttled progress callback in both single-thread and worker modes.
+- `workers`: Number of parallel worker threads (default: 1, CLI: `--workers <number|auto>`). Workers reuse a pool across hybrid phases, share the archive buffer and receive dictionary shards. In worker mode `onAttempt` is throttled (about every 200ms); provide `onProgress` for an explicit throttled progress callback in both single-thread and worker modes.
 - `multiFileValidate`: For ZIP archives, cross-check candidates that pass the target file's ZipCrypto header against up to two additional encrypted ZipCrypto file headers, reducing false-positive full decompressions (default: true; assumes entries share the same password)
 - `signal`: Optional `AbortSignal` used to cancel an attack. Progress is saved before returning and `onAbort` is called.
 - `--no-common-passwords`: Disable automatic generation of common passwords (CLI only)
 - `--progress-dir <dir>`: Directory used to store progress files (CLI only)
 - `--no-skip-duplicates`: Disable skipping dictionary passwords during the brute-force phase (CLI only)
 - `onAttempt`: Callback function called for each attempt. Receives parameters: (password, attempts, { speed, eta, total })
-- `onProgress`: Optional throttled progress callback (about every 200ms). Receives the same parameters as `onAttempt`; in worker mode it is used instead of `onAttempt` when provided
+- `onProgress`: Optional throttled progress callback (about every 200ms). Receives the same parameters as `onAttempt`; in worker mode it is used instead of `onAttempt` when provided. In hybrid attacks, progress `attempts` are relative to the current phase while `onSuccess`/`onFailure` report cumulative attempts
 - `onSuccess`: Callback function called when password is found. Receives parameters: (password, attempts, { elapsed, speed })
 - `onFailure`: Callback function called when password is not found. Receives parameters: ({ elapsed, speed, attempts })
 - `onAbort`: Callback function called when the attack is cancelled via `signal`. Receives parameters: ({ elapsed, speed, attempts })
@@ -322,11 +322,12 @@ const archiveDecrypt = new ArchiveDecrypt('encrypted.zip', {
 ## Limitations
 
 - For RAR files, requires node-unrar-js for password verification
-- For ZIP files, uses adm-zip for password verification
+- For ZIP files, adm-zip is used for archive parsing/fallback while ZipCrypto and WinZip AES verification is implemented directly for speed
 - Large character sets and long passwords can result in very slow brute force attacks
 - Target file name must match exactly, including path and case sensitivity
 - Does not support all compression methods or encryption algorithms (ZIP ZipCrypto and WinZip AES AE-1/AE-2 with 128/192/256-bit keys are supported)
-- Header-encrypted RAR archives are verified against the encrypted headers (file extraction and `targetFileName` selection are not used for them)
+- ZIP AES verification uses PBKDF2-HMAC-SHA1 (1000 iterations), so it is intentionally much slower per attempt than ZipCrypto; use `workers` / `--workers` to parallelize it
+- Header-encrypted RAR archives are verified against the encrypted headers; `targetFileName` is validated after headers are decrypted (file extraction is not used)
 - Worker mode duplicates archive data in each worker thread, so memory usage scales with `workers`; progress resuming in worker mode requires the same `workers` value
 - Progress indices use JavaScript numbers, so resuming after more than 2^53 attempts is not supported (practically unreachable)
 

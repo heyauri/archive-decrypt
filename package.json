@@ -15,7 +15,7 @@
   "scripts": {
     "test": "node --test test/",
     "bench": "node test/benchmark.js",
-    "typecheck": "tsc --noEmit --strict --skipLibCheck index.d.ts"
+    "typecheck": "tsc --noEmit --strict --skipLibCheck --module commonjs index.d.ts test/types.ts"
   },
   "engines": {
     "node": ">=18"

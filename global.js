@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 const fs = require('fs');
+const os = require('os');
 const ArchiveDecryptWrapper = require('./index');
 const utils = require('./src/utils');
 const { program } = require('commander');
@@ -16,13 +17,20 @@ function parseInteger(value) {
     return parseInt(value, 10);
 }
 
+function parseWorkers(value) {
+    if (String(value).toLowerCase() === 'auto') {
+        return Math.max(1, os.cpus().length);
+    }
+    return parseInt(value, 10);
+}
+
 // Create common callback functions
 function createCallbacks(options) {
     let lastRenderTime = 0;
     const samples = [];
 
     return {
-        onAttempt: (password, attempts, info) => {
+        onProgress: (password, attempts, info) => {
             if (options.quiet) return;
 
             const now = Date.now();
@@ -119,7 +127,7 @@ function addCommonOptions(cmd) {
         .option('--no-load-progress', 'Disable loading saved progress')
         .option('--progress-dir <dir>', 'Directory for progress files')
         .option('--progress-interval <ms>', 'Progress save interval in milliseconds', parseInteger, 60000)
-        .option('--workers <number>', 'Number of parallel worker threads', parseInteger, 1)
+        .option('--workers <number|auto>', 'Number of parallel worker threads, or "auto" for CPU count', parseWorkers, 1)
         .option('--no-skip-duplicates', 'Do not skip dictionary passwords during the brute-force phase')
         .option('--no-common-passwords', 'Disable common passwords generation');
 }

@@ -60,10 +60,14 @@ function* generatePasswords(charset, minLength, maxLength, maxAttempts, startInd
         const passwordChars = new Array(length);
         let localOffset = offsetInBlock;
         while (localOffset < count && yielded < maxAttempts) {
-            for (let i = 0; i < length; i++) {
-                passwordChars[i] = chars[indices[i]];
+            if (length === 1) {
+                yield chars[indices[0]];
+            } else {
+                for (let i = 0; i < length; i++) {
+                    passwordChars[i] = chars[indices[i]];
+                }
+                yield passwordChars.join('');
             }
-            yield passwordChars.join('');
             yielded++;
 
             localOffset += stride;

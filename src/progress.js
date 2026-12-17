@@ -9,6 +9,29 @@ class ProgressManager {
         this.logger = logger || console;
         this.archiveHash = this._generateArchiveHash();
         this.progressFile = path.join(this.progressDir, `${this.archiveHash}.json`);
+        this._cleanupStaleTempFiles();
+    }
+
+    _cleanupStaleTempFiles() {
+        try {
+            if (!fs.existsSync(this.progressDir)) return;
+            const prefix = `${path.basename(this.progressFile)}.tmp-`;
+            const now = Date.now();
+            for (const name of fs.readdirSync(this.progressDir)) {
+                if (!name.startsWith(prefix)) continue;
+                const fullPath = path.join(this.progressDir, name);
+                try {
+                    const stats = fs.statSync(fullPath);
+                    if (now - stats.mtimeMs > 60000) {
+                        fs.unlinkSync(fullPath);
+                    }
+                } catch (_) {
+                    // ignore individual cleanup errors
+                }
+            }
+        } catch (_) {
+            // ignore cleanup errors
+        }
     }
 
     _generateArchiveHash() {
