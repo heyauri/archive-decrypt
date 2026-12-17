@@ -21,7 +21,16 @@ class RarDecrypt extends ArchiveDecrypt {
                 : fileBuffer.buffer.slice(fileBuffer.byteOffset, fileBuffer.byteOffset + fileBuffer.byteLength);
         }
         this.rarExtractor = null;
+        this.headerEncrypted = false;
         this.isSyncDecryptor = true;
+    }
+
+    _listArchive() {
+        const list = this.rarExtractor.getFileList();
+        return {
+            arcHeader: list.arcHeader,
+            headers: [...list.fileHeaders]
+        };
     }
 
     async initializeTargetFile() {
@@ -31,20 +40,27 @@ class RarDecrypt extends ArchiveDecrypt {
             });
         }
 
-        let list;
+        this.headerEncrypted = false;
+        let archive;
         try {
-            list = this.rarExtractor.getFileList();
+            archive = this._listArchive();
         } catch (error) {
             if (error.reason === 'ERAR_MISSING_PASSWORD' || error.reason === 'ERAR_BAD_PASSWORD') {
-                throw new Error('Header-encrypted RAR archives are not supported');
+                this.headerEncrypted = true;
+                this.targetFile = null;
+                this.logger.info('Header-encrypted RAR archive detected; verifying passwords against encrypted headers');
+                return;
             }
             throw error;
         }
-        if (list.arcHeader?.flags?.headerEncrypted) {
-            throw new Error('Header-encrypted RAR archives are not supported');
+        if (archive.arcHeader?.flags?.headerEncrypted) {
+            this.headerEncrypted = true;
+            this.targetFile = null;
+            this.logger.info('Header-encrypted RAR archive detected; verifying passwords against encrypted headers');
+            return;
         }
 
-        const fileHeaders = [...list.fileHeaders];
+        const fileHeaders = archive.headers;
         const allFiles = fileHeaders.filter(header => !header.flags.directory);
         const encryptedFiles = allFiles.filter(header => header.flags.encrypted);
 
@@ -83,6 +99,34 @@ class RarDecrypt extends ArchiveDecrypt {
     }
 
     decryptFile(file, password) {
+        if (this.headerEncrypted) {
+            try {
+                // Reuse the extractor and set its password before listing encrypted headers
+                this.rarExtractor._password = password;
+                this._listArchive();
+                return {
+                    status: true,
+                    file: file ?? null,
+                    message: 'success'
+                };
+            } catch (error) {
+                if (error.reason === 'ERAR_BAD_PASSWORD' || error.reason === 'ERAR_MISSING_PASSWORD') {
+                    return {
+                        status: false,
+                        file,
+                        message: 'password_error'
+                    };
+                }
+                this.logger.error('Error during header decryption:', error.reason, error.message);
+                return {
+                    status: false,
+                    file,
+                    message: 'unexpected_error',
+                    extra: error.message
+                };
+            }
+        }
+
         try {
             const result = this.rarExtractor.extract({
                 files: [file],

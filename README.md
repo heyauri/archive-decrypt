@@ -9,7 +9,7 @@ A Node.js package for brute force and dictionary attacks on encrypted archive fi
 - **Hybrid Attack**: Combine dictionary and brute force attacks
 - **Programmatic API**: Use in your Node.js applications
 - **Command Line Interface**: Use from your terminal
-- **Support for Multiple Formats**: Works with both ZIP and RAR files
+- **Support for Multiple Formats**: Works with both ZIP and RAR files, including ZIP ZipCrypto, WinZip AES (AE-1/AE-2, 128/192/256-bit) and header-encrypted RAR archives
 - **Target File Selection**: Specify a specific file to verify password (faster)
 - **Character Set Presets**: Use predefined character sets like `lowercase`, `numbers`, etc.
 - **Progress Display**: Shows speed, ETA, and progress
@@ -259,7 +259,7 @@ All attack methods support these options:
 - `loadProgress`: Load and resume from saved progress (default: false for API, enabled by default in CLI; disable with `--no-load-progress`)
 - `progressInterval`: Progress save interval in milliseconds (default: 60000)
 - `workers`: Number of parallel worker threads (default: 1, CLI: `--workers <number>`). Workers reuse a pool across hybrid phases, share the archive buffer and receive dictionary shards. In worker mode `onAttempt` is throttled (about every 200ms); provide `onProgress` for an explicit throttled progress callback in both single-thread and worker modes.
-- `multiFileValidate`: For ZIP archives, cross-check candidates that pass the target file's ZipCrypto header against up to two additional encrypted file headers, reducing false-positive full decompressions (default: true)
+- `multiFileValidate`: For ZIP archives, cross-check candidates that pass the target file's ZipCrypto header against up to two additional encrypted ZipCrypto file headers, reducing false-positive full decompressions (default: true; assumes entries share the same password)
 - `signal`: Optional `AbortSignal` used to cancel an attack. Progress is saved before returning and `onAbort` is called.
 - `--no-common-passwords`: Disable automatic generation of common passwords (CLI only)
 - `--progress-dir <dir>`: Directory used to store progress files (CLI only)
@@ -307,7 +307,7 @@ const archiveDecrypt = new ArchiveDecrypt('encrypted.zip', {
 - **Dictionary Attack**: Fastest option, especially with a good wordlist
 - **Brute Force Attack**: Can be very slow for long passwords or large character sets
 - **Hybrid Attack**: Balances speed and coverage by trying dictionary first, then brute force
-- **Target File**: Using `targetFileName` can significantly improve performance by only verifying a specific file (preferably small). If not specified, the smallest file in the archive will be automatically selected.
+- **Target File**: Using `targetFileName` can significantly improve performance by only verifying a specific file (preferably small). If not specified, the smallest encrypted file in the archive is automatically selected (ZipCrypto entries are preferred over AES entries because AES PBKDF2 verification is much slower per attempt).
 - **File Size Matters**: Larger files take longer to decrypt and verify. Always prefer using the smallest file possible for password verification.
 - **RAR vs ZIP**: ZIP files are generally faster to verify than RAR files
 - **Character Set Size**: Smaller character sets will result in faster brute force attacks
@@ -325,8 +325,8 @@ const archiveDecrypt = new ArchiveDecrypt('encrypted.zip', {
 - For ZIP files, uses adm-zip for password verification
 - Large character sets and long passwords can result in very slow brute force attacks
 - Target file name must match exactly, including path and case sensitivity
-- Does not support all compression methods or encryption algorithms (ZIP AES encryption is not supported)
-- Header-encrypted RAR archives (encrypted file names) are not supported
+- Does not support all compression methods or encryption algorithms (ZIP ZipCrypto and WinZip AES AE-1/AE-2 with 128/192/256-bit keys are supported)
+- Header-encrypted RAR archives are verified against the encrypted headers (file extraction and `targetFileName` selection are not used for them)
 - Worker mode duplicates archive data in each worker thread, so memory usage scales with `workers`; progress resuming in worker mode requires the same `workers` value
 - Progress indices use JavaScript numbers, so resuming after more than 2^53 attempts is not supported (practically unreachable)
 

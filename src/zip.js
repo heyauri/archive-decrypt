@@ -1,5 +1,6 @@
 const fs = require('fs');
 const zlib = require('zlib');
+const crypto = require('crypto');
 const AdmZip = require('adm-zip');
 const ArchiveDecrypt = require('./ArchiveDecrypt');
 
@@ -7,6 +8,7 @@ const AES_METHOD = 99;
 const STORED_METHOD = 0;
 const DEFLATED_METHOD = 8;
 const LOCAL_HEADER_SIGNATURE = 0x04034b50;
+const AES_EXTRA_ID = 0x9901;
 const hasNativeCrc32 = typeof zlib.crc32 === 'function';
 
 // CRC32 lookup table used by ZipCrypto key derivation and fallback CRC calculation
@@ -43,6 +45,59 @@ function resolveArchiveBuffer(archiveBuffer) {
     return null;
 }
 
+function findExtraField(extraBuffer, targetId) {
+    if (!extraBuffer || typeof extraBuffer.length !== 'number') return null;
+    let offset = 0;
+    while (offset + 4 <= extraBuffer.length) {
+        const id = extraBuffer.readUInt16LE(offset);
+        const size = extraBuffer.readUInt16LE(offset + 2);
+        offset += 4;
+        if (offset + size > extraBuffer.length) break;
+        if (id === targetId) {
+            return extraBuffer.slice(offset, offset + size);
+        }
+        offset += size;
+    }
+    return null;
+}
+
+/**
+ * WinZip AES uses AES-CTR with a 128-bit little-endian counter starting at 1.
+ * Node's built-in CTR mode increments the counter in big-endian order, so we
+ * generate the keystream via AES-ECB blocks instead.
+ */
+function aesCtrCrypt(key, input) {
+    const output = Buffer.allocUnsafe(input.length);
+    const cipher = crypto.createCipheriv(`aes-${key.length * 8}-ecb`, key, null);
+    cipher.setAutoPadding(false);
+
+    const counter = Buffer.alloc(16);
+    counter[0] = 1;
+    const batchBlocks = 256;
+    const counterBatch = Buffer.allocUnsafe(batchBlocks * 16);
+
+    let offset = 0;
+    while (offset < input.length) {
+        const remaining = input.length - offset;
+        const blocks = Math.min(batchBlocks, Math.ceil(remaining / 16));
+        for (let block = 0; block < blocks; block++) {
+            counter.copy(counterBatch, block * 16);
+            for (let i = 0; i < 16; i++) {
+                counter[i] = (counter[i] + 1) & 0xff;
+                if (counter[i] !== 0) break;
+            }
+        }
+        const keystream = cipher.update(counterBatch.subarray(0, blocks * 16));
+        const bytes = Math.min(remaining, blocks * 16);
+        for (let i = 0; i < bytes; i++) {
+            output[offset + i] = input[offset + i] ^ keystream[i];
+        }
+        offset += bytes;
+    }
+    cipher.final();
+    return output;
+}
+
 class ZipDecrypt extends ArchiveDecrypt {
     constructor(zipPath, globalOptions = {}) {
         super(zipPath, globalOptions);
@@ -57,30 +112,83 @@ class ZipDecrypt extends ArchiveDecrypt {
         this.isSyncDecryptor = true;
     }
 
+    _readLocalHeaderInfo(entry) {
+        try {
+            const buffer = this.zipBuffer;
+            const header = entry.header;
+            const offset = header.offset;
+            if (offset < 0 || offset + 30 > buffer.length) return null;
+            if (buffer.readUInt32LE(offset) !== LOCAL_HEADER_SIGNATURE) return null;
+            const fileNameLength = buffer.readUInt16LE(offset + 26);
+            const extraLength = buffer.readUInt16LE(offset + 28);
+            const nameEnd = offset + 30 + fileNameLength;
+            const extraEnd = nameEnd + extraLength;
+            if (extraEnd > buffer.length) return null;
+            const compressedSize = header.compressedSize;
+            if (extraEnd + compressedSize > buffer.length) return null;
+            return {
+                header,
+                offset,
+                dataOffset: extraEnd,
+                compressedSize,
+                localExtra: buffer.slice(nameEnd, extraEnd)
+            };
+        } catch (_) {
+            return null;
+        }
+    }
+
+    _parseAesExtra(entry, localInfo = null) {
+        const info = localInfo || this._readLocalHeaderInfo(entry);
+        if (!info) return null;
+        let extra = findExtraField(info.localExtra, AES_EXTRA_ID);
+        if (!extra && entry.extra && typeof entry.extra.length === 'number') {
+            extra = findExtraField(entry.extra, AES_EXTRA_ID);
+        }
+        if (!extra || extra.length < 7) return null;
+        return {
+            version: extra.readUInt16LE(0),
+            vendor: extra.slice(2, 4).toString('ascii'),
+            strength: extra.readUInt8(4),
+            method: extra.readUInt16LE(5)
+        };
+    }
+
+    _getAesInfo(entry) {
+        const aesInfo = this._parseAesExtra(entry);
+        if (!aesInfo) return null;
+        if (aesInfo.vendor !== 'AE') return null;
+        if (aesInfo.version !== 1 && aesInfo.version !== 2) return null;
+        if (aesInfo.strength !== 1 && aesInfo.strength !== 2 && aesInfo.strength !== 3) return null;
+        if (aesInfo.method !== STORED_METHOD && aesInfo.method !== DEFLATED_METHOD) return null;
+        return aesInfo;
+    }
+
     _assertSupportedMethod(entry) {
         const method = entry.header.method;
         if (method === AES_METHOD) {
-            throw new Error('AES-encrypted ZIP archives are not supported');
+            const aesInfo = this._getAesInfo(entry);
+            if (!aesInfo) {
+                throw new Error('Unsupported or malformed ZIP AES encryption metadata');
+            }
+            return;
         }
         if (method !== STORED_METHOD && method !== DEFLATED_METHOD) {
             throw new Error(`Unsupported ZIP compression method: ${method}`);
         }
     }
 
-    _buildHeaderCheck(entry) {
+    _buildZipCryptoCheck(entry) {
         try {
             const header = entry.header;
             if (!header.encrypted) return null;
+            const localInfo = this._readLocalHeaderInfo(entry);
+            if (!localInfo) return null;
+            const { dataOffset, compressedSize } = localInfo;
+            if (compressedSize < 12) return null;
             const buffer = this.zipBuffer;
-            const offset = header.offset;
-            if (offset < 0 || offset + 30 > buffer.length) return null;
-            if (buffer.readUInt32LE(offset) !== LOCAL_HEADER_SIGNATURE) return null;
-            const fileNameLength = buffer.readUInt16LE(offset + 26);
-            const extraLength = buffer.readUInt16LE(offset + 28);
-            const dataOffset = offset + 30 + fileNameLength + extraLength;
-            const compressedSize = header.compressedSize;
-            if (compressedSize < 12 || dataOffset + compressedSize > buffer.length) return null;
             return {
+                kind: 'zipcrypto',
                 headerBytes: buffer.slice(dataOffset, dataOffset + 12),
                 payloadOffset: dataOffset + 12,
                 payloadLength: compressedSize - 12,
@@ -94,20 +202,53 @@ class ZipDecrypt extends ArchiveDecrypt {
         }
     }
 
+    _buildEntryCheck(entry) {
+        const method = entry.header.method;
+        if (method === AES_METHOD) {
+            const aesInfo = this._getAesInfo(entry);
+            if (!aesInfo) return null;
+            const localInfo = this._readLocalHeaderInfo(entry);
+            if (!localInfo) return null;
+            const { dataOffset, compressedSize } = localInfo;
+            const saltLength = aesInfo.strength === 1 ? 8 : (aesInfo.strength === 2 ? 12 : 16);
+            const keyLength = saltLength * 2;
+            if (compressedSize < saltLength + 2 + 10) return null;
+            const buffer = this.zipBuffer;
+            const cipherOffset = dataOffset + saltLength + 2;
+            return {
+                kind: 'aes',
+                aesVersion: aesInfo.version,
+                strength: aesInfo.strength,
+                actualMethod: aesInfo.method,
+                saltLength,
+                keyLength,
+                salt: buffer.slice(dataOffset, dataOffset + saltLength),
+                verifier: buffer.slice(dataOffset + saltLength, dataOffset + saltLength + 2),
+                cipherOffset,
+                cipherLength: compressedSize - saltLength - 2 - 10,
+                authCode: buffer.slice(dataOffset + compressedSize - 10, dataOffset + compressedSize),
+                uncompressedSize: entry.header.size,
+                crc: entry.header.crc >>> 0
+            };
+        }
+        return this._buildZipCryptoCheck(entry);
+    }
+
     _prepareFastCheck(entry) {
         this.fastCheck = null;
         this.secondaryChecks = [];
         this._passwordErrorResult = null;
         this._successResult = null;
 
-        const check = this._buildHeaderCheck(entry);
+        const check = this._buildEntryCheck(entry);
         if (!check) return;
 
         this.fastCheck = check;
         this._passwordErrorResult = { status: false, file: entry, message: 'password_error' };
         this._successResult = { status: true, file: entry, message: 'success' };
 
-        if (this.options.multiFileValidate !== false) {
+        // Secondary cross-checks are cheap only for ZipCrypto entries
+        if (check.kind === 'zipcrypto' && this.options.multiFileValidate !== false) {
             const others = this.entries.filter(other => (
                 !other.isDirectory
                 && other !== entry
@@ -117,7 +258,7 @@ class ZipDecrypt extends ArchiveDecrypt {
             ));
             for (const other of others) {
                 if (this.secondaryChecks.length >= 2) break;
-                const secondary = this._buildHeaderCheck(other);
+                const secondary = this._buildZipCryptoCheck(other);
                 if (secondary) this.secondaryChecks.push(secondary);
             }
         }
@@ -128,7 +269,7 @@ class ZipDecrypt extends ArchiveDecrypt {
      * Returns key state on match, or null on mismatch/non-string password.
      */
     _checkHeaderPassword(check, password) {
-        if (!check || typeof password !== 'string') return null;
+        if (!check || check.kind !== 'zipcrypto' || typeof password !== 'string') return null;
 
         const headerBytes = check.headerBytes;
         let k0 = 0x12345678;
@@ -177,6 +318,9 @@ class ZipDecrypt extends ArchiveDecrypt {
     _fastCheckPassword(password) {
         if (!this.fastCheck) return true;
         if (typeof password !== 'string') return true;
+        if (this.fastCheck.kind === 'aes') {
+            return this._verifyAesPassword(this.fastCheck, password).status === true;
+        }
         return this._checkHeaderPassword(this.fastCheck, password) !== null;
     }
 
@@ -226,6 +370,62 @@ class ZipDecrypt extends ArchiveDecrypt {
         }
     }
 
+    /**
+     * WinZip AES (AE-1 / AE-2) verification:
+     * PBKDF2-HMAC-SHA1 key derivation -> 2-byte verifier -> HMAC-SHA1 over ciphertext.
+     * AE-1 additionally stores CRC and is verified by decrypting/decompressing.
+     */
+    _verifyAesPassword(check, password) {
+        try {
+            const derived = crypto.pbkdf2Sync(
+                Buffer.from(password, 'utf8'),
+                check.salt,
+                1000,
+                2 * check.keyLength + 2,
+                'sha1'
+            );
+            const verifierOffset = 2 * check.keyLength;
+            if (derived[verifierOffset] !== check.verifier[0]
+                || derived[verifierOffset + 1] !== check.verifier[1]) {
+                return this._passwordErrorResult;
+            }
+
+            const encryptionKey = derived.subarray(0, check.keyLength);
+            const authKey = derived.subarray(check.keyLength, 2 * check.keyLength);
+            const ciphertext = this.zipBuffer.subarray(check.cipherOffset, check.cipherOffset + check.cipherLength);
+
+            const hmac = crypto.createHmac('sha1', authKey).update(ciphertext).digest().subarray(0, 10);
+            if (!crypto.timingSafeEqual(hmac, check.authCode)) {
+                return this._passwordErrorResult;
+            }
+
+            // AE-2 stores 0 in the CRC field; AE-1 stores the real CRC and must be verified
+            if (check.crc !== 0) {
+                const compressed = aesCtrCrypt(encryptionKey, ciphertext);
+                let data;
+                if (check.actualMethod === STORED_METHOD) {
+                    if (compressed.length !== check.uncompressedSize) {
+                        return this._passwordErrorResult;
+                    }
+                    data = compressed;
+                } else if (check.actualMethod === DEFLATED_METHOD) {
+                    data = zlib.inflateRawSync(compressed, {
+                        maxOutputLength: Math.max(1, check.uncompressedSize)
+                    });
+                } else {
+                    return this._passwordErrorResult;
+                }
+                if (computeCrc32(data) !== check.crc) {
+                    return this._passwordErrorResult;
+                }
+            }
+
+            return this._successResult;
+        } catch (_) {
+            return this._passwordErrorResult;
+        }
+    }
+
     initializeTargetFile() {
         this.targetFile = null;
         this.fastCheck = null;
@@ -250,33 +450,44 @@ class ZipDecrypt extends ArchiveDecrypt {
             return;
         }
 
-        // Choose the smallest encrypted non-empty file to speed up validation
-        let smallestCost = Infinity;
-        let hasAesEncrypted = false;
+        // Choose the smallest encrypted non-empty file to speed up validation.
+        // Prefer ZipCrypto entries over AES when both exist, because AES PBKDF2
+        // verification is orders of magnitude more expensive per candidate.
+        let bestZipCrypto = null;
+        let bestZipCryptoCost = Infinity;
+        let bestAes = null;
+        let bestAesCost = Infinity;
         let unsupportedMethod = null;
         for (const entry of fileEntries) {
             if (!entry.header.encrypted) continue;
             const method = entry.header.method;
             if (method === AES_METHOD) {
-                hasAesEncrypted = true;
-                continue;
-            }
-            if (method !== STORED_METHOD && method !== DEFLATED_METHOD) {
+                if (!this._getAesInfo(entry)) {
+                    unsupportedMethod = 'AES';
+                    continue;
+                }
+            } else if (method !== STORED_METHOD && method !== DEFLATED_METHOD) {
                 unsupportedMethod = method;
                 continue;
             }
             if (entry.header.size === 0) continue;
 
             const cost = entry.header.compressedSize + entry.header.size;
-            if (cost < smallestCost) {
-                smallestCost = cost;
-                this.targetFile = entry;
+            if (method === AES_METHOD) {
+                if (cost < bestAesCost) {
+                    bestAesCost = cost;
+                    bestAes = entry;
+                }
+            } else if (cost < bestZipCryptoCost) {
+                bestZipCryptoCost = cost;
+                bestZipCrypto = entry;
             }
         }
+        this.targetFile = bestZipCrypto || bestAes;
 
         if (!this.targetFile) {
-            if (hasAesEncrypted) {
-                throw new Error('AES-encrypted ZIP archives are not supported');
+            if (unsupportedMethod === 'AES') {
+                throw new Error('Unsupported or malformed ZIP AES encryption metadata');
             }
             if (unsupportedMethod !== null) {
                 throw new Error(`Unsupported ZIP compression method: ${unsupportedMethod}`);
@@ -288,9 +499,12 @@ class ZipDecrypt extends ArchiveDecrypt {
     }
 
     decryptFile(file, password) {
-        // Fast path: ZipCrypto header check (plus optional secondary file header check)
-        // and full decryption/inflate/CRC verification without throwing exceptions.
+        // Fast path: ZipCrypto header check / AES verifier, plus full verification
+        // without throwing exceptions.
         if (this.fastCheck && file === this.targetFile && typeof password === 'string') {
+            if (this.fastCheck.kind === 'aes') {
+                return this._verifyAesPassword(this.fastCheck, password);
+            }
             const state = this._checkHeaderPassword(this.fastCheck, password);
             if (!state) {
                 return this._passwordErrorResult;

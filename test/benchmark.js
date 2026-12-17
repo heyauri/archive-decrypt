@@ -36,6 +36,7 @@ function runZipBenchmark() {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-decrypt-bench-'));
     try {
         const decryptor = new ZipDecrypt(fixture, { silent: true, progressDir: path.join(tempDir, 'progress') });
+        decryptor.options = { ...decryptor.options, targetFileName: 'test.txt' };
         decryptor.initializeTargetFile();
         const target = decryptor.targetFile;
         const wrongPassword = 'wrong-password-xyz';
@@ -77,6 +78,7 @@ async function runAttackBenchmark() {
         const result = await decryptor.dictionaryAttack({
             dictionary,
             includeCommonPasswords: false,
+            targetFileName: 'test.txt',
             saveProgress: false,
             loadProgress: false
         });

@@ -3,10 +3,13 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
+const zlib = require('zlib');
 
 const ArchiveDecrypt = require('../src/ArchiveDecrypt');
 const ArchiveDecryptWrapper = require('../index');
 const ZipDecrypt = require('../src/zip');
+const RarDecrypt = require('../src/rar');
 const zipCrypto = require('adm-zip/methods/zipcrypto');
 const utils = require('../src/utils');
 const commonPasswords = require('../src/commonPasswords');
@@ -71,6 +74,124 @@ function createEncryptedZip(files, password) {
         central.writeUInt16LE(entry.nameBuf.length, 28);
         central.writeUInt32LE(entry.offset, 42);
         entry.nameBuf.copy(central, 46);
+        centralParts.push(central);
+        offset += central.length;
+    }
+
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(offset - centralOffset, 12);
+    eocd.writeUInt32LE(centralOffset, 16);
+
+    return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
+
+function aesCtrCryptTest(key, input) {
+    const output = Buffer.allocUnsafe(input.length);
+    const cipher = crypto.createCipheriv(`aes-${key.length * 8}-ecb`, key, null);
+    cipher.setAutoPadding(false);
+    const counter = Buffer.alloc(16);
+    counter[0] = 1;
+    let offset = 0;
+    while (offset < input.length) {
+        const blocks = Math.min(256, Math.ceil((input.length - offset) / 16));
+        const counters = Buffer.allocUnsafe(blocks * 16);
+        for (let block = 0; block < blocks; block++) {
+            counter.copy(counters, block * 16);
+            for (let i = 0; i < 16; i++) {
+                counter[i] = (counter[i] + 1) & 0xff;
+                if (counter[i] !== 0) break;
+            }
+        }
+        const keystream = cipher.update(counters);
+        const bytes = Math.min(input.length - offset, blocks * 16);
+        for (let i = 0; i < bytes; i++) {
+            output[offset + i] = input[offset + i] ^ keystream[i];
+        }
+        offset += bytes;
+    }
+    cipher.final();
+    return output;
+}
+
+// Build a minimal WinZip AES (AE-1 / AE-2) encrypted ZIP archive for tests
+function createAesEncryptedZip(files, password, { strength = 3, version = 2, method = 8 } = {}) {
+    const saltLength = strength === 1 ? 8 : (strength === 2 ? 12 : 16);
+    const keyLength = saltLength * 2;
+    const localParts = [];
+    const centralParts = [];
+    const entries = [];
+    let offset = 0;
+
+    for (const file of files) {
+        const data = Buffer.from(file.data);
+        const nameBuf = Buffer.from(file.name, 'utf8');
+        const compressed = method === 0 ? data : zlib.deflateRawSync(data);
+        const salt = crypto.randomBytes(saltLength);
+        const derived = crypto.pbkdf2Sync(Buffer.from(password, 'utf8'), salt, 1000, 2 * keyLength + 2, 'sha1');
+        const encryptionKey = derived.subarray(0, keyLength);
+        const authKey = derived.subarray(keyLength, 2 * keyLength);
+        const verifier = derived.subarray(2 * keyLength, 2 * keyLength + 2);
+        const ciphertext = aesCtrCryptTest(encryptionKey, compressed);
+        const authCode = crypto.createHmac('sha1', authKey).update(ciphertext).digest().subarray(0, 10);
+        const payload = Buffer.concat([salt, verifier, ciphertext, authCode]);
+        const crcField = version === 2 ? 0 : testCrc32(data);
+
+        const aesExtraData = Buffer.alloc(7);
+        aesExtraData.writeUInt16LE(version, 0);
+        aesExtraData.write('AE', 2, 'ascii');
+        aesExtraData.writeUInt8(strength, 4);
+        aesExtraData.writeUInt16LE(method, 5);
+        const extra = Buffer.alloc(4 + aesExtraData.length);
+        extra.writeUInt16LE(0x9901, 0);
+        extra.writeUInt16LE(aesExtraData.length, 2);
+        aesExtraData.copy(extra, 4);
+
+        const flags = 0x41; // encrypted + strong encryption
+        const local = Buffer.alloc(30 + nameBuf.length + extra.length);
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt16LE(51, 4);
+        local.writeUInt16LE(flags, 6);
+        local.writeUInt16LE(99, 8);
+        local.writeUInt32LE(crcField, 14);
+        local.writeUInt32LE(payload.length, 18);
+        local.writeUInt32LE(data.length, 22);
+        local.writeUInt16LE(nameBuf.length, 26);
+        local.writeUInt16LE(extra.length, 28);
+        nameBuf.copy(local, 30);
+        extra.copy(local, 30 + nameBuf.length);
+
+        entries.push({
+            nameBuf,
+            extra,
+            flags,
+            crcField,
+            encryptedLength: payload.length,
+            dataLength: data.length,
+            offset
+        });
+        localParts.push(local, payload);
+        offset += local.length + payload.length;
+    }
+
+    const centralOffset = offset;
+    for (const entry of entries) {
+        const central = Buffer.alloc(46 + entry.nameBuf.length + entry.extra.length);
+        central.writeUInt32LE(0x02014b50, 0);
+        central.writeUInt16LE(51, 4);
+        central.writeUInt16LE(51, 6);
+        central.writeUInt16LE(entry.flags, 8);
+        central.writeUInt16LE(99, 10);
+        central.writeUInt32LE(entry.crcField, 16);
+        central.writeUInt32LE(entry.encryptedLength, 20);
+        central.writeUInt32LE(entry.dataLength, 24);
+        central.writeUInt16LE(entry.nameBuf.length, 28);
+        central.writeUInt16LE(entry.extra.length, 30);
+        central.writeUInt32LE(entry.offset, 42);
+        entry.nameBuf.copy(central, 46);
+        entry.extra.copy(central, 46 + entry.nameBuf.length);
         centralParts.push(central);
         offset += central.length;
     }
@@ -356,10 +477,27 @@ test('ZIP fast ZipCrypto check integration', { skip: !fs.existsSync(path.join(__
     const result = await wrapper.dictionaryAttack({
         dictionary: ['0000', '1234'],
         includeCommonPasswords: false,
+        targetFileName: 'test.txt',
         saveProgress: false,
         loadProgress: false
     });
     assert.equal(result, '1234');
+});
+
+test('ZIP AES real fixture entry (AE-2) verification', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test3.zip')) }, async () => {
+    const temp = makeTemp();
+    const wrapper = new ArchiveDecryptWrapper(path.join(__dirname, '..', 'files', 'test3.zip'), {
+        silent: true,
+        progressDir: temp.progressDir
+    });
+    const result = await wrapper.dictionaryAttack({
+        dictionary: ['0000', '1234', '3456'],
+        includeCommonPasswords: false,
+        targetFileName: '2.txt',
+        saveProgress: false,
+        loadProgress: false
+    });
+    assert.equal(result, '3456');
 });
 
 test('RAR integration', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test.rar')) }, async () => {
@@ -387,6 +525,7 @@ test('parallel worker dictionary attack', { skip: !fs.existsSync(path.join(__dir
     const result = await wrapper.dictionaryAttack({
         dictionary: ['0000', '1234'],
         includeCommonPasswords: false,
+        targetFileName: 'test.txt',
         workers: 2,
         saveProgress: true,
         loadProgress: true,
@@ -408,6 +547,7 @@ test('parallel worker brute-force attack', { skip: !fs.existsSync(path.join(__di
         charset: 'numbers',
         minLength: 1,
         maxLength: 4,
+        targetFileName: 'test.txt',
         workers: 2,
         saveProgress: false,
         loadProgress: false
@@ -427,6 +567,7 @@ test('parallel worker hybrid attack', { skip: !fs.existsSync(path.join(__dirname
         charset: 'numbers',
         minLength: 1,
         maxLength: 2,
+        targetFileName: 'test.txt',
         workers: 2,
         saveProgress: false,
         loadProgress: false
@@ -444,6 +585,7 @@ test('parallel worker abort saves progress and resumes', { skip: !fs.existsSync(
     const result1 = await wrapper1.dictionaryAttack({
         dictionary: ['a', 'b', 'c', 'd', '1234'],
         includeCommonPasswords: false,
+        targetFileName: 'test.txt',
         workers: 2,
         delay: 100,
         saveProgress: true,
@@ -464,12 +606,30 @@ test('parallel worker abort saves progress and resumes', { skip: !fs.existsSync(
     const result2 = await wrapper2.dictionaryAttack({
         dictionary: ['a', 'b', 'c', 'd', '1234'],
         includeCommonPasswords: false,
+        targetFileName: 'test.txt',
         workers: 2,
         saveProgress: true,
         loadProgress: true
     });
     assert.equal(result2, '1234');
     assert.equal(fs.readdirSync(temp.progressDir).length, 0);
+});
+
+test('parallel worker ZIP AES dictionary attack', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test3.zip')) }, async () => {
+    const temp = makeTemp();
+    const wrapper = new ArchiveDecryptWrapper(path.join(__dirname, '..', 'files', 'test3.zip'), {
+        silent: true,
+        progressDir: temp.progressDir
+    });
+    const result = await wrapper.dictionaryAttack({
+        dictionary: ['0000', '3456'],
+        includeCommonPasswords: false,
+        targetFileName: '2.txt',
+        workers: 2,
+        saveProgress: false,
+        loadProgress: false
+    });
+    assert.equal(result, '3456');
 });
 
 test('parallel worker RAR dictionary attack', { skip: !fs.existsSync(path.join(__dirname, '..', 'files', 'test.rar')) }, async () => {
@@ -494,6 +654,7 @@ test('ZIP false positive header match is rejected by full verification', { skip:
         silent: true,
         progressDir: temp.progressDir
     });
+    decryptor.options = { ...decryptor.options, targetFileName: 'test.txt' };
     decryptor.initializeTargetFile();
 
     let candidate = null;
@@ -623,4 +784,95 @@ test('onProgress is invoked as a throttled progress callback', async () => {
     assert.equal(result, null);
     assert.equal(attemptCalls, 3);
     assert.ok(progressCalls >= 1);
+});
+
+test('ZIP AES AE-2 (256-bit, deflated) decryption and verification', async () => {
+    const temp = makeTemp();
+    const zipPath = path.join(temp.dir, 'aes-ae2.zip');
+    const content = Buffer.from('winzip aes ae-2 test content '.repeat(40));
+    fs.writeFileSync(zipPath, createAesEncryptedZip([{ name: 'secret.txt', data: content }], 'aes-pass', {
+        strength: 3, version: 2, method: 8
+    }));
+
+    const decryptor = new ZipDecrypt(zipPath, { silent: true, progressDir: temp.progressDir });
+    decryptor.initializeTargetFile();
+    assert.equal(decryptor.fastCheck.kind, 'aes');
+    assert.equal(decryptor.decryptFile(decryptor.targetFile, 'wrong').status, false);
+    assert.equal(decryptor.decryptFile(decryptor.targetFile, 'aes-pass').status, true);
+
+    const wrapper = new ArchiveDecryptWrapper(zipPath, { silent: true, progressDir: temp.progressDir });
+    const result = await wrapper.dictionaryAttack({
+        dictionary: ['wrong', 'aes-pass'],
+        includeCommonPasswords: false,
+        saveProgress: false,
+        loadProgress: false
+    });
+    assert.equal(result, 'aes-pass');
+});
+
+test('ZIP AES AE-1 (128-bit, stored) decryption and verification', async () => {
+    const temp = makeTemp();
+    const zipPath = path.join(temp.dir, 'aes-ae1.zip');
+    const content = Buffer.from('winzip aes ae-1 stored content');
+    fs.writeFileSync(zipPath, createAesEncryptedZip([{ name: 'stored.txt', data: content }], 'legacy-pass', {
+        strength: 1, version: 1, method: 0
+    }));
+
+    const decryptor = new ZipDecrypt(zipPath, { silent: true, progressDir: temp.progressDir });
+    decryptor.initializeTargetFile();
+    assert.equal(decryptor.fastCheck.kind, 'aes');
+    assert.equal(decryptor.decryptFile(decryptor.targetFile, 'wrong').status, false);
+    assert.equal(decryptor.decryptFile(decryptor.targetFile, 'legacy-pass').status, true);
+});
+
+test('header-encrypted RAR verifies passwords via encrypted headers', async () => {
+    const temp = makeTemp();
+    const rarPath = path.join(temp.dir, 'header-encrypted.rar');
+    fs.writeFileSync(rarPath, 'dummy-rar');
+
+    class FakeHeaderEncryptedExtractor {
+        constructor() {
+            this._password = '';
+            this.listCalls = 0;
+        }
+        getFileList() {
+            this.listCalls++;
+            if (this._password !== 'secret') {
+                const error = new Error('Wrong password is specified');
+                error.reason = this._password ? 'ERAR_BAD_PASSWORD' : 'ERAR_MISSING_PASSWORD';
+                throw error;
+            }
+            function* headers() {
+                yield {
+                    name: 'secret.txt',
+                    flags: { encrypted: true, solid: false, directory: false },
+                    packSize: 10,
+                    unpSize: 20
+                };
+            }
+            return {
+                arcHeader: { flags: { headerEncrypted: true } },
+                fileHeaders: headers()
+            };
+        }
+        extract() {
+            throw new Error('extract should not be called for header-encrypted archives');
+        }
+    }
+
+    const decryptor = new RarDecrypt(rarPath, { silent: true, progressDir: temp.progressDir });
+    decryptor.rarExtractor = new FakeHeaderEncryptedExtractor();
+    await decryptor.initializeTargetFile();
+    assert.equal(decryptor.headerEncrypted, true);
+    assert.equal(decryptor.decryptFile(null, 'wrong').status, false);
+    assert.equal(decryptor.decryptFile(null, 'wrong').message, 'password_error');
+    assert.equal(decryptor.decryptFile(null, 'secret').status, true);
+
+    const result = await decryptor.dictionaryAttack({
+        dictionary: ['wrong', 'secret'],
+        includeCommonPasswords: false,
+        saveProgress: false,
+        loadProgress: false
+    });
+    assert.equal(result, 'secret');
 });
